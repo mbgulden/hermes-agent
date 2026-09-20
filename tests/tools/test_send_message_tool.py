@@ -3097,3 +3097,53 @@ class TestSendTelegramThreadNotFoundRetry:
         finally:
             if media_path and os.path.exists(media_path):
                 os.unlink(media_path)
+
+
+class TestTelegramRetryDelayClassification:
+    """Regression: a generic read/write timeout on send_message must NOT be
+    retried (the request may have reached Telegram — retrying duplicates the
+    message). Only connect/pool timeouts and server 429/5xx are safe to retry.
+    This was the root cause of the 'duplicate messages' bug.
+    """
+
+    def _delay(self, msg: str, attempt: int = 1):
+        from tools.send_message_tool import _telegram_retry_delay
+        return _telegram_retry_delay(Exception(msg), attempt)
+
+    def test_read_timeout_not_retried(self):
+        assert self._delay("read timed out") is None
+
+    def test_generic_timeout_not_retried(self):
+        assert self._delay("request timeout") is None
+
+    def test_write_timeout_not_retried(self):
+        assert self._delay("write operation timed out") is None
+
+    def test_connect_timeout_retried(self):
+        assert self._delay("ConnectTimeout: connection timed out") == 2.0
+
+    def test_pool_timeout_retried(self):
+        assert self._delay("PoolTimeout: pool timeout") == 2.0
+
+    def test_429_flood_retried(self):
+        assert self._delay("429 too many requests") == 2.0
+
+    def test_504_gateway_timeout_retried(self):
+        # A 504 is server-side (proxy gave up on upstream) — safe to retry,
+        # even though the string contains "timeout".
+        assert self._delay("504 gateway timeout") == 2.0
+
+    def test_502_bad_gateway_retried(self):
+        assert self._delay("502 Bad Gateway") == 2.0
+
+    def test_503_unavailable_retried(self):
+        assert self._delay("503 service unavailable") == 2.0
+
+    def test_plain_network_error_not_retried(self):
+        assert self._delay("connection reset by peer") is None
+
+    def test_retry_after_honored(self):
+        class R(Exception):
+            retry_after = 7
+        from tools.send_message_tool import _telegram_retry_delay
+        assert _telegram_retry_delay(R("retry after 7"), 0) == 7.0
