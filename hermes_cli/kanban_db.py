@@ -1141,6 +1141,12 @@ class Task:
     # Unblock-loop counter. See the column comment in SCHEMA_SQL and
     # ``BLOCK_RECURRENCE_LIMIT``. Reset only on successful completion.
     block_recurrences: int = 0
+    # Creation-side planned-scope counts parsed from the body at
+    # create time (see ``_derive_creation_counts``). None = the body
+    # carried no such signal (no acceptance section, or a legacy row
+    # that predates the columns).
+    acceptance_criteria_count: Optional[int] = None
+    planned_files_count: Optional[int] = None
 
     @classmethod
     def from_row(cls, row: sqlite3.Row) -> "Task":
@@ -1234,6 +1240,16 @@ class Task:
                 int(row["block_recurrences"])
                 if "block_recurrences" in keys and row["block_recurrences"] is not None
                 else 0
+            ),
+            acceptance_criteria_count=(
+                row["acceptance_criteria_count"]
+                if "acceptance_criteria_count" in keys
+                else None
+            ),
+            planned_files_count=(
+                row["planned_files_count"]
+                if "planned_files_count" in keys
+                else None
             ),
         )
 
@@ -1422,7 +1438,14 @@ CREATE TABLE IF NOT EXISTS tasks (
     -- ``blocked`` so a cron can't spin it forever. Reset to 0 only on a
     -- successful completion — NOT on unblock (resetting on unblock is exactly
     -- the amnesia that let the loop run unbounded).
-    block_recurrences    INTEGER NOT NULL DEFAULT 0
+    block_recurrences    INTEGER NOT NULL DEFAULT 0,
+    -- Creation-side planned-scope counts, parsed from the body by
+    -- ``create_task`` (see ``_derive_creation_counts``). NULL = the
+    -- body carried no such signal ("not authored/unknown"), which is
+    -- distinct from a parsed 0. Legacy rows stay NULL via the
+    -- additive migration in ``_migrate_add_optional_columns``.
+    acceptance_criteria_count INTEGER,
+    planned_files_count       INTEGER
 );
 
 CREATE TABLE IF NOT EXISTS task_links (
@@ -2679,6 +2702,23 @@ def _migrate_add_optional_columns(conn: sqlite3.Connection) -> None:
             "block_recurrences INTEGER NOT NULL DEFAULT 0",
         )
 
+    if "acceptance_criteria_count" not in cols:
+        # Creation-side planned-scope counts, parsed from the task body
+        # by ``create_task`` (see ``_derive_creation_counts``). Existing
+        # rows get NULL — the correct "not authored/unknown" value for
+        # tasks created before the parse existed.
+        _add_column_if_missing(
+            conn,
+            "tasks",
+            "acceptance_criteria_count",
+            "acceptance_criteria_count INTEGER",
+        )
+
+    if "planned_files_count" not in cols:
+        _add_column_if_missing(
+            conn, "tasks", "planned_files_count", "planned_files_count INTEGER"
+        )
+
     # Indexes over additive ``tasks`` columns must be created after the
     # columns exist. Keeping them in SCHEMA_SQL breaks legacy boards: SQLite
     # parses each statement in ``executescript`` against the live schema, so a
@@ -3155,6 +3195,71 @@ def _canonical_assignee(assignee: Optional[str]) -> Optional[str]:
     return normalize_profile_name(assignee)
 
 
+_ACCEPTANCE_SECTION_RE = re.compile(r"acceptance", re.IGNORECASE)
+_MD_HEADING_RE = re.compile(r"^\s{0,3}#{1,6}\s+\S")
+_CAPS_LABEL_RE = re.compile(r"^[A-Z][A-Z0-9 /&()'.,-]{2,}:?\s*$")
+_LIST_ITEM_RE = re.compile(r"^\s*(?:[-*+]|\d{1,3}[.)])\s+\S")
+_BACKTICK_SPAN_RE = re.compile(r"`([^`\n]+)`")
+_PATH_TAIL_EXT_RE = re.compile(r"\.[A-Za-z0-9]{1,10}$")
+_TOKEN_EDGE_CHARS = "\"'`()[]{}<>,.;:!?"
+
+
+def _derive_creation_counts(body: object) -> tuple[Optional[int], int]:
+    """Parse planned-scope counts from a task body. Fail-soft.
+
+    Returns ``(acceptance_criteria_count, planned_files_count)``:
+
+    * criteria — list items in the body's acceptance section: scanning
+      starts after the first line matching /acceptance/i and stops at
+      the next section heading (a markdown heading or an ALL-CAPS
+      label line) or at end of body. ``None`` when the body has no
+      acceptance section — an absent section means the author didn't
+      scope it, which is distinct from a present-but-empty section (0).
+    * files — distinct file paths named in the body: absolute-path
+      tokens (``/…``, ``~/…``, ``workspace/…``) plus backticked tokens
+      containing a ``/`` and a file extension. ``0`` when none are
+      named — a body that names no files genuinely plans zero.
+
+    The counts are "as-authored": the same parser applies to every
+    task, which is what makes them comparable across tasks. Never
+    raises; any error yields ``(None, 0)`` so creation proceeds
+    exactly as it did before the counts existed.
+    """
+    try:
+        if not isinstance(body, str) or not body:
+            return None, 0
+
+        criteria: Optional[int] = None
+        in_section = False
+        for line in body.splitlines():
+            if not in_section:
+                if _ACCEPTANCE_SECTION_RE.search(line):
+                    in_section = True
+                    criteria = 0
+                continue
+            if _LIST_ITEM_RE.match(line):
+                criteria = (criteria or 0) + 1
+            elif _MD_HEADING_RE.match(line) or _CAPS_LABEL_RE.match(line.strip()):
+                break
+
+        paths: set[str] = set()
+        for span in _BACKTICK_SPAN_RE.findall(body):
+            token = span.strip()
+            if " " in token or "://" in token:
+                continue
+            if "/" in token and _PATH_TAIL_EXT_RE.search(token.rsplit("/", 1)[-1]):
+                paths.add(token)
+        for raw in body.split():
+            token = raw.strip(_TOKEN_EDGE_CHARS)
+            if not token or "://" in token or token.startswith("//"):
+                continue
+            if token.startswith(("/", "~/", "workspace/")) and "/" in token:
+                paths.add(token)
+        return criteria, len(paths)
+    except Exception:
+        return None, 0
+
+
 def create_task(
     conn: sqlite3.Connection,
     *,
@@ -3183,6 +3288,8 @@ def create_task(
     board: Optional[str] = None,
     project_id: Optional[str] = None,
     project_source_task_id: Optional[str] = None,
+    acceptance_criteria_count: Optional[int] = None,
+    planned_files_count: Optional[int] = None,
 ) -> str:
     """Create a new task and optionally link it under parent tasks.
 
@@ -3222,6 +3329,11 @@ def create_task(
     in its own projects.db, a matching canonical project-linked task in this
     board can supply the repo and branch convention. Its literal worktree is
     never reused; the new task still gets its own task-id-keyed path.
+
+    ``acceptance_criteria_count`` / ``planned_files_count`` are the
+    planned-scope counts stored on the row. When a kwarg is None the
+    count is derived from ``body`` by ``_derive_creation_counts``; an
+    explicit kwarg always wins over the parse.
     """
     model_override = (model_override or "").strip() or None
     provider_override = (provider_override or "").strip() or None
@@ -3408,6 +3520,26 @@ def create_task(
         if row:
             return row["id"]
 
+    # Creation-side planned-scope counts: explicit kwargs win over the
+    # body parse; the parse itself is fail-soft (see
+    # ``_derive_creation_counts``), and a non-integer kwarg falls back
+    # to the parsed value rather than failing creation.
+    _derived_criteria, _derived_files = _derive_creation_counts(body)
+    if acceptance_criteria_count is None:
+        acceptance_criteria_count = _derived_criteria
+    else:
+        try:
+            acceptance_criteria_count = int(acceptance_criteria_count)
+        except (TypeError, ValueError):
+            acceptance_criteria_count = _derived_criteria
+    if planned_files_count is None:
+        planned_files_count = _derived_files
+    else:
+        try:
+            planned_files_count = int(planned_files_count)
+        except (TypeError, ValueError):
+            planned_files_count = _derived_files
+
     now = int(time.time())
 
     # Resolve workspace_path from board-level default_workdir when the
@@ -3497,8 +3629,9 @@ def create_task(
                         max_runtime_seconds,
                         skills, max_retries, model_override, provider_override,
                         reasoning_effort,
-                        goal_mode, goal_max_turns, session_id
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        goal_mode, goal_max_turns, session_id,
+                        acceptance_criteria_count, planned_files_count
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         task_id,
@@ -3524,6 +3657,8 @@ def create_task(
                         1 if goal_mode else 0,
                         int(goal_max_turns) if goal_max_turns is not None else None,
                         session_id,
+                        acceptance_criteria_count,
+                        planned_files_count,
                     ),
                 )
                 for pid in parents:
