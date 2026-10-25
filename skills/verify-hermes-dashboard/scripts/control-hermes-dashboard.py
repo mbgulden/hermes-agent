@@ -47,11 +47,29 @@ SERVICE = "hermes-dashboard.service"
 UNIT_FILE = "/etc/systemd/system/hermes-dashboard.service"
 EXPECTED_TITLE = "Hermes Agent - Dashboard"
 # SPA client routes (non-/api) that must all serve the same shell.
-KEY_ROUTES = [
-    "", "chat", "sessions", "cron", "skills", "models", "profiles", "plugins",
-    "system", "logs", "files", "config", "env", "mcp", "docs", "pairing",
-    "webhooks", "analytics", "channels",
-]
+# /docs is a live probe: it serves the standalone Swagger UI page (its own
+# title), not the SPA shell — so it carries its own expected title.
+KEY_ROUTES: dict[str, str] = {
+    "": EXPECTED_TITLE,
+    "chat": EXPECTED_TITLE,
+    "sessions": EXPECTED_TITLE,
+    "cron": EXPECTED_TITLE,
+    "skills": EXPECTED_TITLE,
+    "models": EXPECTED_TITLE,
+    "profiles": EXPECTED_TITLE,
+    "plugins": EXPECTED_TITLE,
+    "system": EXPECTED_TITLE,
+    "logs": EXPECTED_TITLE,
+    "files": EXPECTED_TITLE,
+    "config": EXPECTED_TITLE,
+    "env": EXPECTED_TITLE,
+    "mcp": EXPECTED_TITLE,
+    "docs": "Hermes Agent - Swagger UI",
+    "pairing": EXPECTED_TITLE,
+    "webhooks": EXPECTED_TITLE,
+    "analytics": EXPECTED_TITLE,
+    "channels": EXPECTED_TITLE,
+}
 # Read-only API endpoints exercised by `drive` (all confirmed on this surface).
 KEY_API_PATHS = [
     "/api/health",      # public
@@ -60,7 +78,18 @@ KEY_API_PATHS = [
     "/api/portal",      # gated
     "/api/curator",     # gated
 ]
-PUBLIC_PATHS = {"/api/health", "/api/status"}
+# Mirrors hermes_cli/dashboard_auth/public_paths.py PUBLIC_API_PATHS — used
+# only to annotate `api` output (auth_expected), never to bypass the gate.
+PUBLIC_PATHS = frozenset({
+    "/api/health",
+    "/api/status",
+    "/api/config/defaults",
+    "/api/config/schema",
+    "/api/model/info",
+    "/api/dashboard/themes",
+    "/api/dashboard/plugins",
+    "/api/cron/fire",
+})
 TOKEN_ENV = "HERMES_DASHBOARD_SESSION_TOKEN"
 
 # Repo root is derived relative to this file: <repo>/skills/verify-hermes-dashboard/scripts/
@@ -282,14 +311,14 @@ def cmd_pages(args) -> None:
     base = f"http://{DEFAULT_HOST}:{args.port}"
     results = []
     failures = 0
-    for route in KEY_ROUTES:
-        entry = {"route": "/" + route}
+    for route, expected_title in KEY_ROUTES.items():
+        entry = {"route": "/" + route, "expected_title": expected_title}
         try:
             code, body, _ = http_get(base + "/" + route)
             html = body.decode("utf-8", "replace")
             entry["status"] = code
             entry["title"] = extract_title(html)
-            entry["title_ok"] = entry["title"] == EXPECTED_TITLE
+            entry["title_ok"] = entry["title"] == expected_title
             entry["asset_hash"] = extract_asset_hash(html)
         except ConnectionError as e:
             entry.update(status=None, title=None, title_ok=False, asset_hash=None,
@@ -304,8 +333,11 @@ def cmd_pages(args) -> None:
         "ok": failures == 0, "routes": results,
     }
     if failures:
-        report["error"] = (f"{failures}/{len(results)} routes failed "
-                           f"(expected 200 + title {EXPECTED_TITLE!r} on every SPA route)")
+        bad = [f"{r['route']}->{r.get('status')} (got title {r.get('title')!r}, "
+               f"expected {r.get('expected_title')!r})"
+               for r in results if not r["ok"]]
+        report["error"] = (f"{failures}/{len(results)} routes failed: "
+                           + "; ".join(bad))
     out(report, 0 if failures == 0 else 1)
 
 
@@ -342,9 +374,9 @@ def cmd_api(args) -> None:
         "token_used": token_used,
         "token_source": token_source if token_used else "not-needed-or-unavailable",
         "public_allowlist_hit": expected_public,
+        "body_chars": len(body_text),
         "body_truncated": len(body_text) > 4096,
         "body": body_text[:4096],
-        "body_bytes": len(body),
     }
     # Full body to evidence (redacted) so nothing is lost.
     try:
@@ -353,7 +385,7 @@ def cmd_api(args) -> None:
         safe = re.sub(r"[^A-Za-z0-9._-]+", "_", path.strip("/"))
         full = EVIDENCE_DIR / f"api-{ts}-{safe}.json"
         full.write_text(json.dumps({"path": path, "status": code,
-                                    "body": body_b64}, indent=2))
+                                    "body": body_text}, indent=2))
         entry["full_body_file"] = str(full)
     except OSError as e:
         entry["full_body_file"] = None
@@ -563,18 +595,18 @@ def cmd_drive(args) -> None:
 def _pages_collect(base: str) -> dict:
     results = []
     failures = 0
-    for route in KEY_ROUTES:
-        entry: dict = {"route": "/" + route}
+    for route, expected_title in KEY_ROUTES.items():
+        entry: dict = {"route": "/" + route, "expected_title": expected_title}
         try:
             code, body, _ = http_get(base + "/" + route)
             html = body.decode("utf-8", "replace")
             entry["status"] = code
             entry["title"] = extract_title(html)
-            entry["title_ok"] = entry["title"] == EXPECTED_TITLE
+            entry["title_ok"] = entry["title"] == expected_title
             entry["asset_hash"] = extract_asset_hash(html)
         except ConnectionError as e:
-            entry.update(status=None, title=None, title_ok=False, asset_hash=None,
-                         error=str(e))
+            entry.update(status=None, title=None, title_ok=False,
+                         asset_hash=None, error=str(e))
         entry["ok"] = entry.get("status") == 200 and entry.get("title_ok")
         if not entry["ok"]:
             failures += 1
