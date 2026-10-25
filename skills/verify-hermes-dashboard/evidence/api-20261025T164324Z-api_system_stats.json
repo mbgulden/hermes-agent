@@ -1,0 +1,5 @@
+{
+  "path": "/api/system/stats",
+  "status": 200,
+  "body": "{\"os\":\"Linux\",\"os_release\":\"6.8.0-139-generic\",\"os_version\":\"#139-Ubuntu SMP PREEMPT_DYNAMIC Sat Aug  1 03:52:05 UTC 2026\",\"platform\":\"Linux-6.8.0-139-generic-x86_64-with-glibc2.39\",\"arch\":\"x86_64\",\"hostname\":\"webtop-hermes\",\"python_version\":\"3.12.3\",\"python_impl\":\"CPython\",\"hermes_version\":\"0.20.5\",\"cpu_count\":24,\"memory\":{\"total\":135067312128,\"available\":110291857408,\"used\":24775454720,\"percent\":18.3},\"disk\":{\"total\":416481677312,\"used\":343280328704,\"free\":73184571392,\"percent\":82.4},\"cpu_percent\":21.3,\"load_avg\":[2.67431640625,2.57958984375,2.64013671875],\"uptime_seconds\":2896982,\"process\":{\"pid\":1359,\"rss\":396378112,\"create_time\":1790049702,\"num_threads\":39},\"psutil\":true}"
+}
