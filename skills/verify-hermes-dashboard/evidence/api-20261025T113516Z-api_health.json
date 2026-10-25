@@ -1,0 +1,5 @@
+{
+  "path": "/api/health",
+  "status": 200,
+  "body": "{\"ok\":true,\"version\":\"0.20.5\",\"auth_required\":false}"
+}
