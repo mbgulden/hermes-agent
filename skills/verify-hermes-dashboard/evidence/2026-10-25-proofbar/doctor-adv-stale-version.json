@@ -1,0 +1,45 @@
+{
+  "command": "doctor",
+  "base": "http://127.0.0.1:9119",
+  "expected_version": "9.9.9",
+  "repo_version": "0.20.5",
+  "ok": false,
+  "checks": [
+    {
+      "check": "service_active",
+      "ok": true,
+      "detail": "systemctl is-active hermes-dashboard.service -> 'active' (rc 0)"
+    },
+    {
+      "check": "process_cwd",
+      "ok": true,
+      "detail": "pid 1359 cwd -> /home/ubuntu"
+    },
+    {
+      "check": "api_health",
+      "ok": false,
+      "detail": "GET /api/health -> 200; ok=True; version=0.20.5 (expected 9.9.9)"
+    },
+    {
+      "check": "root_title",
+      "ok": true,
+      "detail": "GET / -> 200; <title>='Hermes Agent - Dashboard' (expected 'Hermes Agent - Dashboard')"
+    },
+    {
+      "check": "asset_hash",
+      "ok": true,
+      "detail": "served index JS index-BZQka6K2.js; present in hermes_cli/web_dist/assets: True"
+    },
+    {
+      "check": "api_status",
+      "ok": true,
+      "detail": "GET /api/status -> 200; version=0.20.5; gateway_running=True"
+    },
+    {
+      "check": "token_gate",
+      "ok": true,
+      "detail": "no-token 401; with-token 200 (token source: env:HERMES_DASHBOARD_SESSION_TOKEN)"
+    }
+  ],
+  "error": "doctor FAILED: api_health: GET /api/health -> 200; ok=True; version=0.20.5 (expected 9.9.9)"
+}

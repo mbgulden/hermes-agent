@@ -1,0 +1,45 @@
+{
+  "command": "doctor",
+  "base": "http://127.0.0.1:9999",
+  "expected_version": "0.20.5",
+  "repo_version": "0.20.5",
+  "ok": false,
+  "checks": [
+    {
+      "check": "service_active",
+      "ok": true,
+      "detail": "systemctl is-active hermes-dashboard.service -> 'active' (rc 0)"
+    },
+    {
+      "check": "process_cwd",
+      "ok": true,
+      "detail": "pid 1359 cwd -> /home/ubuntu"
+    },
+    {
+      "check": "api_health",
+      "ok": false,
+      "detail": "GET /api/health failed: cannot reach http://127.0.0.1:9999/api/health: [Errno 111] Connection refused"
+    },
+    {
+      "check": "root_title",
+      "ok": false,
+      "detail": "GET / failed: cannot reach http://127.0.0.1:9999/: [Errno 111] Connection refused"
+    },
+    {
+      "check": "asset_hash",
+      "ok": false,
+      "detail": "skipped (root fetch failed)"
+    },
+    {
+      "check": "api_status",
+      "ok": false,
+      "detail": "GET /api/status failed: cannot reach http://127.0.0.1:9999/api/status: [Errno 111] Connection refused"
+    },
+    {
+      "check": "token_gate",
+      "ok": false,
+      "detail": "no-token None; with-token None (token source: env:HERMES_DASHBOARD_SESSION_TOKEN)"
+    }
+  ],
+  "error": "doctor FAILED: api_health: GET /api/health failed: cannot reach http://127.0.0.1:9999/api/health: [Errno 111] Connection refused; root_title: GET / failed: cannot reach http://127.0.0.1:9999/: [Errno 111] Connection refused; asset_hash: skipped (root fetch failed); api_status: GET /api/status failed: cannot reach http://127.0.0.1:9999/api/status: [Errno 111] Connection refused; token_gate: no-token None; with-token None (token source: env:HERMES_DASHBOARD_SESSION_TOKEN)"
+}
