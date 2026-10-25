@@ -1,0 +1,253 @@
+{
+  "command": "drive",
+  "base": "http://127.0.0.1:9119",
+  "ok": true,
+  "expected_version": "0.20.5",
+  "sections": {
+    "pages": {
+      "ok": true,
+      "routes_total": 19,
+      "routes_failed": 0,
+      "routes": [
+        {
+          "route": "/",
+          "expected_title": "Hermes Agent - Dashboard",
+          "status": 200,
+          "title": "Hermes Agent - Dashboard",
+          "title_ok": true,
+          "asset_hash": "index-BZQka6K2.js",
+          "ok": true
+        },
+        {
+          "route": "/chat",
+          "expected_title": "Hermes Agent - Dashboard",
+          "status": 200,
+          "title": "Hermes Agent - Dashboard",
+          "title_ok": true,
+          "asset_hash": "index-BZQka6K2.js",
+          "ok": true
+        },
+        {
+          "route": "/sessions",
+          "expected_title": "Hermes Agent - Dashboard",
+          "status": 200,
+          "title": "Hermes Agent - Dashboard",
+          "title_ok": true,
+          "asset_hash": "index-BZQka6K2.js",
+          "ok": true
+        },
+        {
+          "route": "/cron",
+          "expected_title": "Hermes Agent - Dashboard",
+          "status": 200,
+          "title": "Hermes Agent - Dashboard",
+          "title_ok": true,
+          "asset_hash": "index-BZQka6K2.js",
+          "ok": true
+        },
+        {
+          "route": "/skills",
+          "expected_title": "Hermes Agent - Dashboard",
+          "status": 200,
+          "title": "Hermes Agent - Dashboard",
+          "title_ok": true,
+          "asset_hash": "index-BZQka6K2.js",
+          "ok": true
+        },
+        {
+          "route": "/models",
+          "expected_title": "Hermes Agent - Dashboard",
+          "status": 200,
+          "title": "Hermes Agent - Dashboard",
+          "title_ok": true,
+          "asset_hash": "index-BZQka6K2.js",
+          "ok": true
+        },
+        {
+          "route": "/profiles",
+          "expected_title": "Hermes Agent - Dashboard",
+          "status": 200,
+          "title": "Hermes Agent - Dashboard",
+          "title_ok": true,
+          "asset_hash": "index-BZQka6K2.js",
+          "ok": true
+        },
+        {
+          "route": "/plugins",
+          "expected_title": "Hermes Agent - Dashboard",
+          "status": 200,
+          "title": "Hermes Agent - Dashboard",
+          "title_ok": true,
+          "asset_hash": "index-BZQka6K2.js",
+          "ok": true
+        },
+        {
+          "route": "/system",
+          "expected_title": "Hermes Agent - Dashboard",
+          "status": 200,
+          "title": "Hermes Agent - Dashboard",
+          "title_ok": true,
+          "asset_hash": "index-BZQka6K2.js",
+          "ok": true
+        },
+        {
+          "route": "/logs",
+          "expected_title": "Hermes Agent - Dashboard",
+          "status": 200,
+          "title": "Hermes Agent - Dashboard",
+          "title_ok": true,
+          "asset_hash": "index-BZQka6K2.js",
+          "ok": true
+        },
+        {
+          "route": "/files",
+          "expected_title": "Hermes Agent - Dashboard",
+          "status": 200,
+          "title": "Hermes Agent - Dashboard",
+          "title_ok": true,
+          "asset_hash": "index-BZQka6K2.js",
+          "ok": true
+        },
+        {
+          "route": "/config",
+          "expected_title": "Hermes Agent - Dashboard",
+          "status": 200,
+          "title": "Hermes Agent - Dashboard",
+          "title_ok": true,
+          "asset_hash": "index-BZQka6K2.js",
+          "ok": true
+        },
+        {
+          "route": "/env",
+          "expected_title": "Hermes Agent - Dashboard",
+          "status": 200,
+          "title": "Hermes Agent - Dashboard",
+          "title_ok": true,
+          "asset_hash": "index-BZQka6K2.js",
+          "ok": true
+        },
+        {
+          "route": "/mcp",
+          "expected_title": "Hermes Agent - Dashboard",
+          "status": 200,
+          "title": "Hermes Agent - Dashboard",
+          "title_ok": true,
+          "asset_hash": "index-BZQka6K2.js",
+          "ok": true
+        },
+        {
+          "route": "/docs",
+          "expected_title": "Hermes Agent - Swagger UI",
+          "status": 200,
+          "title": "Hermes Agent - Swagger UI",
+          "title_ok": true,
+          "asset_hash": null,
+          "ok": true
+        },
+        {
+          "route": "/pairing",
+          "expected_title": "Hermes Agent - Dashboard",
+          "status": 200,
+          "title": "Hermes Agent - Dashboard",
+          "title_ok": true,
+          "asset_hash": "index-BZQka6K2.js",
+          "ok": true
+        },
+        {
+          "route": "/webhooks",
+          "expected_title": "Hermes Agent - Dashboard",
+          "status": 200,
+          "title": "Hermes Agent - Dashboard",
+          "title_ok": true,
+          "asset_hash": "index-BZQka6K2.js",
+          "ok": true
+        },
+        {
+          "route": "/analytics",
+          "expected_title": "Hermes Agent - Dashboard",
+          "status": 200,
+          "title": "Hermes Agent - Dashboard",
+          "title_ok": true,
+          "asset_hash": "index-BZQka6K2.js",
+          "ok": true
+        },
+        {
+          "route": "/channels",
+          "expected_title": "Hermes Agent - Dashboard",
+          "status": 200,
+          "title": "Hermes Agent - Dashboard",
+          "title_ok": true,
+          "asset_hash": "index-BZQka6K2.js",
+          "ok": true
+        }
+      ]
+    },
+    "api": {
+      "ok": true,
+      "endpoints": [
+        {
+          "path": "/api/health",
+          "status": 200,
+          "public": true,
+          "body_head": "{\"ok\":true,\"version\":\"0.20.5\",\"auth_required\":false}"
+        },
+        {
+          "path": "/api/status",
+          "status": 200,
+          "public": true,
+          "body_head": "{\"version\":\"0.20.5\",\"release_date\":\"2026.8.19\",\"config_version\":23,\"latest_config_version\":39,\"can_update_hermes\":true,\"gateway_running\":true,\"gateway_state\":\"running\",\"gateway_platforms\":{\"webhook\":{"
+        },
+        {
+          "path": "/api/system/stats",
+          "status": 200,
+          "public": false,
+          "body_head": "{\"os\":\"Linux\",\"os_release\":\"6.8.0-139-generic\",\"os_version\":\"#139-Ubuntu SMP PREEMPT_DYNAMIC Sat Aug  1 03:52:05 UTC 2026\",\"platform\":\"Linux-6.8.0-139-generic-x86_64-with-glibc2.39\",\"arch\":\"x86_64\",\"h"
+        },
+        {
+          "path": "/api/portal",
+          "status": 200,
+          "public": false,
+          "body_head": "{\"logged_in\":false,\"portal_url\":null,\"inference_url\":null,\"provider\":\"qwen27b-fred-local\",\"subscription_url\":\"https://portal.nousresearch.com/manage-subscription\",\"features\":[{\"label\":\"Web tools\",\"sta"
+        },
+        {
+          "path": "/api/curator",
+          "status": 200,
+          "public": false,
+          "body_head": "{\"enabled\":true,\"paused\":false,\"interval_hours\":24,\"last_run_at\":\"2026-10-25T20:32:40.504216+00:00\",\"min_idle_hours\":2.0,\"stale_after_days\":30,\"archive_after_days\":90}"
+        }
+      ],
+      "token_source": "env:HERMES_DASHBOARD_SESSION_TOKEN"
+    },
+    "gates": {
+      "ok": true,
+      "results": [
+        {
+          "tool": "py_compile",
+          "command": "/home/ubuntu/.local/share/pipx/venvs/hermes-agent/bin/python3 -m py_compile /home/ubuntu/work/hermes-agent-fork/skills/verify-hermes-dashboard/scripts/control-hermes-dashboard.py",
+          "exit_code": 0,
+          "stdout_tail": "",
+          "stderr_tail": ""
+        },
+        {
+          "tool": "ruff",
+          "command": "/home/ubuntu/.local/share/pipx/venvs/hermes-agent/bin/ruff check /home/ubuntu/work/hermes-agent-fork/skills/verify-hermes-dashboard/scripts/control-hermes-dashboard.py",
+          "exit_code": 0,
+          "stdout_tail": "All checks passed!",
+          "stderr_tail": ""
+        }
+      ]
+    },
+    "evidence": {
+      "status": 200,
+      "snapshot": "/home/ubuntu/work/hermes-agent-fork/skills/verify-hermes-dashboard/evidence/2026-10-25-drive/snapshot.html",
+      "screenshot": {
+        "ok": true,
+        "file": "/home/ubuntu/work/hermes-agent-fork/skills/verify-hermes-dashboard/evidence/2026-10-25-drive/screenshot.png",
+        "exit_code": 0,
+        "stderr_tail": "tomatic fallback to software WebGL has been deprecated. Please use the --enable-unsafe-swiftshader flag to opt in to lower security guarantees for trusted content.\n521996 bytes written to file /home/ubuntu/work/hermes-agent-fork/skills/verify-hermes-dashboard/evidence/2026-10-25-drive/screenshot.png"
+      },
+      "ok": true
+    }
+  },
+  "failures": []
+}
