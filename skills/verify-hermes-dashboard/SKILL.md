@@ -200,7 +200,20 @@ Drive conventions:
 
 ## Feature map
 
-See `features/README.md` for the index; one file per user-facing area (shell/routes,
-health+status, sessions view, cron view, models/profiles view, files view,
-portal/ops). Each file answers: what the feature is, how the user reaches it, how
+See `features/README.md` for the index (its count must equal the feature files
+on disk); one file per user-facing area:
+
+- `features/shell-routes.md` — the SPA shell at every top-level route + the
+  `/docs` Swagger-UI exception.
+- `features/health-status.md` — public liveness endpoints (`/api/health`,
+  `/api/status`) and the public/gated split.
+- `features/sessions.md` — sessions list/search/messages + the known 500 on
+  `/api/sessions/stats` (stale-holder incident).
+- `features/cron.md` — cron jobs per profile, blueprints, delivery targets.
+- `features/skills-mcp.md` — installed skills list + content, MCP server list
+  + catalog.
+- `features/system-ops.md` — system stats, portal, profiles, models, config,
+  env, curator, learning graph, toolsets, logs, files.
+
+Each file answers: what the feature is, how the user reaches it, how
 this harness drives it, and what observable end state proves it works.
