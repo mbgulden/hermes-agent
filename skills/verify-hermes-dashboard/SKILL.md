@@ -28,11 +28,18 @@ CONFIRMED LIVE FACTS (verified 2026-10-25 on webtop-hermes, do not re-guess):
   `hermes_cli` → `/home/ubuntu/work/hermes-agent-fork/hermes_cli`)
 - Page title (served `/`): `Hermes Agent - Dashboard`
 - SPA asset: `/assets/index-BZQka6K2.js` + `/assets/index-Bq6BJgNT.css` (hashed names change per build)
-- Auth model: `/api/health` and `/api/status` are public (`hermes_cli.dashboard_auth.public_paths.PUBLIC_API_PATHS`).
-  All other `/api/*` require `Authorization: <token>` header or `?token=` query param
-  (exact match against `HERMES_DASHBOARD_SESSION_TOKEN`). In this deployment `auth_required=false`
-  (loopback mode) but the token gate is still enforced on non-public paths — `/api/system/stats`
-  without token returns 401.
+- Auth model: the public allowlist is `hermes_cli.dashboard_auth.public_paths.PUBLIC_API_PATHS`
+  (live-verified 2026-10-25): `/api/health`, `/api/status`, `/api/config/defaults`,
+  `/api/config/schema`, `/api/model/info`, `/api/dashboard/themes`, `/api/dashboard/plugins`,
+  `/api/cron/fire` (the last 404s in this build — the route isn't defined, but the path is
+  allowlisted). All other `/api/*` require the session token: the `X-Hermes-Session-Token`
+  header OR `Authorization: Bearer <token>` (verified against `web_server.py:
+  _has_valid_session_token` — a raw `Authorization: <token>` WITHOUT the `Bearer ` prefix is
+  REJECTED 401). A `?token=` query param is only accepted on `/api/files/download`.
+  In this deployment `auth_required=false` (loopback mode) but the token gate is still
+  enforced on non-public paths — `/api/system/stats` without token returns 401.
+  The control script sends both headers at once (`X-Hermes-Session-Token` + `Authorization:
+  Bearer`), which works against either accepted form.
 - Health check (public): `GET /api/health` → `{"ok":true,"version":"0.20.5","auth_required":false}`
 - Repo: `/home/ubuntu/work/hermes-agent-fork` (fork checkout of hermes-agent; remotes
   `origin`/`upstream` both point at the same GitHub fork). Branch for this work:
@@ -112,11 +119,17 @@ mutate session data, cron jobs, files, or model config.
 ```bash
 # (a) SPA shell at the primary routes (client-side routes observed in the bundle):
 for r in "" chat sessions cron skills models profiles plugins system logs files
-         config env mcp docs pairing webhooks analytics channels; do
+         config env mcp pairing webhooks analytics channels; do
   curl -s -o /tmp/page.html -w "%{http_code} " "http://127.0.0.1:9119/$r"
   grep -c 'Hermes Agent - Dashboard' /tmp/page.html
 done
-# expect: 200 and 1 (title present) for every route
+# expect: 200 and 1 (title present) for every route above
+# NOTE: /docs is an EXCEPTION — it serves the standalone Swagger UI page, not the
+# SPA shell, so it carries its own title 'Hermes Agent - Swagger UI' (live-verified
+# 2026-10-25). Check it separately:
+curl -s -o /tmp/docs.html -w "%{http_code} " "http://127.0.0.1:9119/docs"
+grep -c 'Hermes Agent - Swagger UI' /tmp/docs.html   # expect: 200 and 1
+# The `pages` subcommand already encodes both expectations per route (19 routes).
 
 # (b) Gated API endpoints (token from env, via the control script):
 python3 scripts/control-hermes-dashboard.py pages   # status+title per key route
@@ -127,6 +140,19 @@ python3 scripts/control-hermes-dashboard.py api --path /api/learning/graph
 python3 scripts/control-hermes-dashboard.py api --path /api/learning/node
 python3 scripts/control-hermes-dashboard.py api --path /api/ssh/ownership
 python3 scripts/control-hermes-dashboard.py api --path /api/ops/prompt-size
+
+# (c) Repo build/gate tooling, if present (repo gates: ruff check .; advisory: ty diff):
+python3 scripts/control-hermes-dashboard.py gates          # py_compile + ruff on the harness
+python3 scripts/control-hermes-dashboard.py gates --full   # + npm --workspace web run build (slow)
+
+# (d) Evidence: HTML snapshot (token redacted) + headless-browser screenshot if a
+#     chromium/chrome binary is on PATH (else noted as skipped):
+python3 scripts/control-hermes-dashboard.py evidence --route / --feature drive
+python3 scripts/control-hermes-dashboard.py evidence --route / --feature drive --screenshot
+
+# (e) One-shot full read-only pass = pages + key API + gates + evidence capture:
+python3 scripts/control-hermes-dashboard.py drive
+python3 scripts/control-hermes-dashboard.py drive --skip-gates --no-screenshot
 ```
 
 Drive conventions:
@@ -192,11 +218,31 @@ Drive conventions:
   - `control-hermes-dashboard.py api --path /api/... [--token-env VAR]` — one
     read-only API fetch, JSON of `{path, status, body}` (body truncated to 4KB;
     full body written under `evidence/`).
-  - `control-hermes-dashboard.py evidence --route / --feature NAME` — saves the
-    served HTML (token redacted) + a screenshot if a browser binary is found.
-  - Secrets: the token comes ONLY from env (`HERMES_DASHBOARD_SESSION_TOKEN` or
-    `--token-env VAR` naming an env var that holds it). It is never printed, never
-    written to files, never logged.
+  - `control-hermes-dashboard.py evidence --route / --feature NAME [--screenshot]` — saves
+    the served HTML (token value redacted) under `evidence/<date>-<NAME>/snapshot.html`;
+    `--screenshot` also captures a headless chromium/chrome shot if a browser binary is
+    on PATH (else noted as skipped, not failed).
+  - `control-hermes-dashboard.py gates [--full]` — runs the repo's existing build/gate
+    tooling for this harness: `python -m py_compile` on the script + `ruff check` on the
+    script (ruff is the repo's blocking gate per `.github/workflows/lint.yml`; `ty diff`
+    is advisory). `--full` additionally runs `npm --workspace web run build` (the web
+    workspace build; slow, and skipped with a note if `web/node_modules` is missing).
+    JSON `{ok, results:[{tool, command, exit_code, stdout_tail, stderr_tail}]}`; exit 0
+    iff all gates pass.
+  - `control-hermes-dashboard.py drive [--skip-gates] [--no-evidence] [--no-screenshot]
+    [--full-gates] [--expected-version X]` — one-shot full read-only pass that composes
+    the other subcommands: (1) `pages` (all 19 key routes, per-route expected title
+    including the `/docs` Swagger-UI exception), (2) the 5 key API paths
+    (`/api/health`, `/api/status` public; `/api/system/stats`, `/api/portal`,
+    `/api/curator` token-gated — 401-without-token is the expected state when no token
+    is resolvable), (3) gates, (4) evidence capture into
+    `evidence/<date>-drive/` (token-redacted `snapshot.html` + `screenshot.png` when a
+    browser is present). JSON `{ok, sections:{pages, api, gates, evidence}, failures}`;
+    exit 0 iff all sections pass.
+  - Secrets: the token comes ONLY from env (`HERMES_DASHBOARD_SESSION_TOKEN`, or
+    `--token-env VAR` naming an env var that holds it; fallback: read from the unit's
+    `Environment=` via `systemctl show`). It is never printed, never written to files
+    (evidence snapshots are redacted), never logged, never passed on a command line.
 
 ## Feature map
 
