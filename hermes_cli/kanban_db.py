@@ -10456,6 +10456,22 @@ def _dispatch_once_locked(
             else:
                 result.skipped_unassigned.append(row["id"])
                 continue
+        # Explicit non-spawnable terminal lanes (#kanban-dead-claim 2026-11-19).
+        # These assignees have no spawn target on this host: the control-plane
+        # lane `muse` is pulled by the Muse-side bridge, never by a Hermes
+        # worker. The profile_exists guard below already skips them while no
+        # profile dir exists, but name them explicitly so a future profile
+        # dir (or a profile_exists failure) can never re-open the dead-claim
+        # loop (683 reclaimed muse runs before the guard held). Override with
+        # HERMES_KANBAN_NONSPAWNABLE_LANES="muse,other-lane" (comma-separated).
+        _nonspawnable_lanes = {
+            lane.strip()
+            for lane in os.environ.get("HERMES_KANBAN_NONSPAWNABLE_LANES", "muse").split(",")
+            if lane.strip()
+        }
+        if row_assignee in _nonspawnable_lanes:
+            result.skipped_nonspawnable.append(row["id"])
+            continue
         # Skip ready tasks whose assignee is not a real Hermes profile.
         # `_default_spawn` invokes ``hermes -p <assignee>`` which fails
         # with "Profile 'X' does not exist" when the assignee names a
