@@ -750,6 +750,10 @@ def build_parser(parent_subparsers: argparse._SubParsersAction) -> argparse.Argu
     p_hb.add_argument("task_id")
     p_hb.add_argument("--note", default=None,
                       help="Optional short note attached to the heartbeat event")
+    p_hb.add_argument("--extend", action="store_true",
+                      help="Also extend the claim expiry using the task's stored "
+                           "claim lock (lets a fresh CLI process keep a claim "
+                           "alive past its TTL; plain heartbeat is liveness-only)")
 
     # --- assignees ---
     p_asg = sub.add_parser(
@@ -1266,9 +1270,31 @@ def _cmd_heartbeat(args: argparse.Namespace) -> int:
             note=getattr(args, "note", None),
             expected_run_id=_worker_run_id_for(args.task_id),
         )
-    if not ok:
-        print(f"cannot heartbeat {args.task_id} (not running?)", file=sys.stderr)
-        return 1
+        if not ok:
+            print(f"cannot heartbeat {args.task_id} (not running?)", file=sys.stderr)
+            return 1
+        if getattr(args, "extend", False):
+            # Claim-extending heartbeat (t_f25bc73f, defect 1): a fresh CLI
+            # process has a different _claimer_id() than the lock the claim
+            # was taken with, so heartbeat_claim would no-op with the
+            # caller's lock. Present the task row's STORED claim_lock
+            # instead — the same lock the claimer used.
+            task = kb.get_task(conn, args.task_id)
+            if task is None or task.claim_lock is None:
+                print(f"cannot extend {args.task_id} (no claim held?)",
+                      file=sys.stderr)
+                return 1
+            extended = kb.heartbeat_claim(
+                conn, args.task_id, claimer=task.claim_lock,
+            )
+            if not extended:
+                print(f"cannot extend {args.task_id} (claim lost?)",
+                      file=sys.stderr)
+                return 1
+            new_expires = kb.get_task(conn, args.task_id).claim_expires
+            print(f"Heartbeat recorded for {args.task_id} "
+                  f"(claim extended to {new_expires})")
+            return 0
     print(f"Heartbeat recorded for {args.task_id}")
     return 0
 
