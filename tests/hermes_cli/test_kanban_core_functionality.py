@@ -94,27 +94,21 @@ def test_no_idempotency_key_never_collides(kanban_home):
 # ---------------------------------------------------------------------------
 
 def test_spawn_failure_auto_blocks_after_limit(kanban_home, all_assignees_spawnable):
-    """N consecutive spawn failures on the same task → auto_blocked."""
+    """One spawn failure on the same task → auto_blocked
+    (DEFAULT_FAILURE_LIMIT=1: first failure is final)."""
     def _bad_spawn(task, ws):
         raise RuntimeError("no PATH")
 
     conn = kb.connect()
     try:
         tid = kb.create_task(conn, title="x", assignee="worker")
-        assert kb.DEFAULT_FAILURE_LIMIT == 2
-        # One default-limit failure → still ready, counter grows.
+        assert kb.DEFAULT_FAILURE_LIMIT == 1
+        # One default-limit failure trips the guard.
         res1 = kb.dispatch_once(conn, spawn_fn=_bad_spawn)
-        assert tid not in res1.auto_blocked
-        task = kb.get_task(conn, tid)
-        assert task.status == "ready"
-        assert task.consecutive_failures == 1
-
-        # Second default-limit failure trips the guard.
-        res2 = kb.dispatch_once(conn, spawn_fn=_bad_spawn)
-        assert tid in res2.auto_blocked
+        assert tid in res1.auto_blocked
         task = kb.get_task(conn, tid)
         assert task.status == "blocked"
-        assert task.consecutive_failures >= 2
+        assert task.consecutive_failures == 1
         assert task.last_failure_error and "no PATH" in task.last_failure_error
     finally:
         conn.close()
@@ -937,7 +931,8 @@ def test_run_slash_every_verb_returns_sensible_output(kanban_home):
 
 def test_max_runtime_terminates_overrun_worker(kanban_home):
     """A running task whose elapsed time exceeds max_runtime_seconds gets
-    SIGTERM'd, emits a ``timed_out`` event, and goes back to ready."""
+    SIGTERM'd, emits a ``timed_out`` event, and trips to blocked
+    (DEFAULT_FAILURE_LIMIT=1: first failure is final)."""
     killed = []
     def _signal_fn(pid, sig):
         killed.append((pid, sig))
@@ -976,7 +971,7 @@ def test_max_runtime_terminates_overrun_worker(kanban_home):
             assert killed and killed[0][0] == os.getpid()
 
             task = kb.get_task(conn, tid)
-            assert task.status == "ready",                 f"timed-out task should reset to ready, got {task.status}"
+            assert task.status == "blocked",               f"timed-out task should trip to blocked, got {task.status}"
             assert task.worker_pid is None
             assert task.last_heartbeat_at is None
 
@@ -991,8 +986,9 @@ def test_max_runtime_terminates_overrun_worker(kanban_home):
         _kb._pid_alive = original_alive
 
 
-def test_repeated_timeouts_auto_block_at_default_limit(kanban_home):
-    """Two timed_out outcomes on the same task/profile trip the retry guard."""
+def test_single_timeout_auto_blocks_at_default_limit(kanban_home):
+    """One timed_out outcome on the same task/profile trips the retry guard
+    (DEFAULT_FAILURE_LIMIT=1: first failure is final)."""
     import hermes_cli.kanban_db as _kb
     original_alive = _kb._pid_alive
     _kb._pid_alive = lambda pid: False
@@ -1013,18 +1009,17 @@ def test_repeated_timeouts_auto_block_at_default_limit(kanban_home):
                 conn, title="long job", assignee="worker",
                 max_runtime_seconds=1,
             )
-            for expected_failures in (1, 2):
-                kb.claim_task(conn, tid)
-                kb._set_worker_pid(conn, tid, os.getpid())
-                _age_active_run(conn, tid)
-                timed_out = kb.enforce_max_runtime(conn, signal_fn=lambda pid, sig: None)
-                assert tid in timed_out
-                task = kb.get_task(conn, tid)
-                assert task.consecutive_failures == expected_failures
+            # One timeout trips the guard at the default limit of 1.
+            kb.claim_task(conn, tid)
+            kb._set_worker_pid(conn, tid, os.getpid())
+            _age_active_run(conn, tid)
+            timed_out = kb.enforce_max_runtime(conn, signal_fn=lambda pid, sig: None)
+            assert tid in timed_out
             task = kb.get_task(conn, tid)
+            assert task.consecutive_failures == 1
             assert task.status == "blocked"
             events = kb.list_events(conn, tid)
-            assert [e.kind for e in events].count("timed_out") == 2
+            assert [e.kind for e in events].count("timed_out") == 1
             gave_up = [e for e in events if e.kind == "gave_up"]
             assert gave_up and gave_up[-1].payload["trigger_outcome"] == "timed_out"
         finally:
@@ -1069,8 +1064,8 @@ def test_create_task_persists_max_runtime(kanban_home):
 
 def test_enforce_max_runtime_integrates_with_dispatch(kanban_home, monkeypatch):
     """enforce_max_runtime + dispatch_once integrate cleanly — a timed-out
-    task goes through ``timed_out`` → ``ready`` and dispatch_once can then
-    re-spawn it without re-reporting the timeout."""
+    task goes through ``timed_out`` → ``blocked`` (DEFAULT_FAILURE_LIMIT=1)
+    and dispatch_once leaves it alone without re-reporting the timeout."""
     import hermes_cli.kanban_db as _kb
     # Leave _pid_alive=True so the crash detector doesn't steal the task
     # before timeout enforcement runs. After SIGTERM in enforce_max_runtime,
@@ -1115,9 +1110,9 @@ def test_enforce_max_runtime_integrates_with_dispatch(kanban_home, monkeypatch):
         # (already released). Confirm the loop doesn't re-report it.
         res = kb.dispatch_once(conn, spawn_fn=lambda t, ws: None)
         task = kb.get_task(conn, tid)
-        # After timeout, task is back in 'ready' and will be re-spawned
-        # by the same pass. That's the intended behaviour.
-        assert task.status in {"ready", "running"}
+        # After timeout, task is blocked (first failure is final) and the
+        # same pass leaves it alone — no re-spawn until a sweep unblocks it.
+        assert task.status == "blocked"
     finally:
         conn.close()
 
@@ -1516,7 +1511,11 @@ def test_multiple_attempts_preserved_as_runs(kanban_home):
 
 
 def test_stale_run_cannot_complete_new_attempt(kanban_home, monkeypatch):
-    """A worker from an earlier attempt cannot close a later retry."""
+    """A worker from an earlier attempt cannot close a later retry.
+
+    (With DEFAULT_FAILURE_LIMIT=1 the crash trips the task to blocked, so
+    the retry starts from the sweep unblock — the guard under test is
+    unchanged.)"""
     import hermes_cli.kanban_db as _kb
 
     conn = kb.connect()
@@ -1529,6 +1528,9 @@ def test_stale_run_cannot_complete_new_attempt(kanban_home, monkeypatch):
         monkeypatch.setattr(_kb, "_pid_alive", lambda pid: False)
         assert kb.detect_crashed_workers(conn) == [tid]
 
+        # DEFAULT_FAILURE_LIMIT=1: the crash trips the task to blocked;
+        # the sweep unblock is the recovery step before the retry.
+        assert kb.unblock_task(conn, tid)
         kb.claim_task(conn, tid)
         run2 = kb.latest_run(conn, tid)
         assert run2.id != run1.id
@@ -1557,7 +1559,11 @@ def test_stale_run_cannot_complete_new_attempt(kanban_home, monkeypatch):
 
 
 def test_stale_run_cannot_block_or_heartbeat_new_attempt(kanban_home, monkeypatch):
-    """Stale retry attempts cannot mutate the active run lifecycle."""
+    """Stale retry attempts cannot mutate the active run lifecycle.
+
+    (With DEFAULT_FAILURE_LIMIT=1 the crash trips the task to blocked, so
+    the retry starts from the sweep unblock — the guards under test are
+    unchanged.)"""
     import hermes_cli.kanban_db as _kb
 
     conn = kb.connect()
@@ -1570,6 +1576,9 @@ def test_stale_run_cannot_block_or_heartbeat_new_attempt(kanban_home, monkeypatc
         monkeypatch.setattr(_kb, "_pid_alive", lambda pid: False)
         assert kb.detect_crashed_workers(conn) == [tid]
 
+        # DEFAULT_FAILURE_LIMIT=1: the crash trips the task to blocked;
+        # the sweep unblock is the recovery step before the retry.
+        assert kb.unblock_task(conn, tid)
         kb.claim_task(conn, tid)
         run2 = kb.latest_run(conn, tid)
         assert run2.id != run1.id
@@ -4225,8 +4234,9 @@ def test_reassign_task_with_reclaim_first_switches_profile(kanban_home):
 # ---------------------------------------------------------------------------
 
 def test_enforce_max_runtime_increments_consecutive_failures(kanban_home, monkeypatch):
-    """A single timeout increments consecutive_failures by 1 (was the
-    infinite-respawn gap before unification)."""
+    """A single timeout increments consecutive_failures by 1 and trips the
+    breaker (DEFAULT_FAILURE_LIMIT=1) — was the infinite-respawn gap
+    before unification."""
     import hermes_cli.kanban_db as _kb
     state = {"sent_term": False}
     def _alive(pid):
@@ -4269,8 +4279,8 @@ def test_enforce_max_runtime_increments_consecutive_failures(kanban_home, monkey
         after = kb.get_task(conn, tid)
         assert after.consecutive_failures == 1
         assert "elapsed" in (after.last_failure_error or "")
-        # Task status flipped back to ready (not yet past threshold).
-        assert after.status == "ready"
+        # With DEFAULT_FAILURE_LIMIT=1 the single timeout trips the breaker.
+        assert after.status == "blocked"
     finally:
         conn.close()
 
@@ -4356,7 +4366,8 @@ def test_repeated_timeouts_trip_the_circuit_breaker(kanban_home, monkeypatch):
 
 
 def test_detect_crashed_workers_increments_counter(kanban_home):
-    """A single crash increments the consecutive_failures counter."""
+    """A single crash increments the consecutive_failures counter (and
+    trips the breaker at the default limit of 1)."""
     conn = kb.connect()
     try:
         tid = kb.create_task(conn, title="crashy", assignee="worker")
@@ -4367,7 +4378,7 @@ def test_detect_crashed_workers_increments_counter(kanban_home):
 
         task = kb.get_task(conn, tid)
         assert task.consecutive_failures == 1
-        assert task.status == "ready"
+        assert task.status == "blocked"
     finally:
         conn.close()
 
@@ -4433,7 +4444,8 @@ def test_detect_crashed_workers_protocol_violation_auto_blocks(kanban_home):
 
 def test_detect_crashed_workers_nonzero_exit_uses_default_limit(kanban_home):
     """A worker that exited non-zero (real error / crash) uses the
-    normal counter path — one failure doesn't trip the breaker.
+    normal counter path — one failure trips the breaker at the
+    default limit of 1.
     """
     import hermes_cli.kanban_db as _kb
     conn = kb.connect()
@@ -4454,8 +4466,8 @@ def test_detect_crashed_workers_nonzero_exit_uses_default_limit(kanban_home):
             _kb._pid_alive = original_alive
 
         task = kb.get_task(conn, tid)
-        assert task.status == "ready", (
-            f"single non-zero crash shouldn't auto-block, got {task.status}"
+        assert task.status == "blocked", (
+            f"single non-zero crash should auto-block at limit 1, got {task.status}"
         )
         assert task.consecutive_failures == 1
         events = kb.list_events(conn, tid)

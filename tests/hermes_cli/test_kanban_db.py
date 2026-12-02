@@ -757,10 +757,12 @@ def test_detect_crashed_workers_systemic_failure_fast_block(
             )
 
 
-def test_detect_crashed_workers_isolated_failure_normal_retry(
+def test_detect_crashed_workers_isolated_failure_auto_blocks(
     kanban_home, monkeypatch,
 ):
-    """Below the systemic threshold, tasks retain normal retry budget."""
+    """With DEFAULT_FAILURE_LIMIT=1, even an isolated crash trips the
+    breaker — the first failure is final (was: below the systemic
+    threshold, tasks retained a normal retry budget)."""
     import hermes_cli.kanban_db as _kb
 
     monkeypatch.setattr(_kb, "_pid_alive", lambda _pid: False)
@@ -783,8 +785,8 @@ def test_detect_crashed_workers_isolated_failure_normal_retry(
 
         for tid in task_ids:
             task = kb.get_task(conn, tid)
-            assert task.status == "ready", (
-                f"task {tid} should stay ready (isolated), got {task.status}"
+            assert task.status == "blocked", (
+                f"task {tid} should trip to blocked (isolated), got {task.status}"
             )
 
 
@@ -1093,8 +1095,11 @@ def test_max_runtime_uses_current_run_start_after_retry(kanban_home, monkeypatch
 
         timed_out = kb.enforce_max_runtime(conn, signal_fn=lambda _pid, _sig: None)
         assert timed_out == [t]
-        assert kb.get_task(conn, t).status == "ready"
+        # DEFAULT_FAILURE_LIMIT=1: the first timeout trips the breaker.
+        assert kb.get_task(conn, t).status == "blocked"
 
+        # Sweep recovery: unblock, then the retry gets a fresh window.
+        assert kb.unblock_task(conn, t)
         kb.claim_task(conn, t, claimer=f"{host}:retry")
         retry_run = kb.latest_run(conn, t)
         conn.execute(
@@ -1248,11 +1253,14 @@ def test_recompute_ready_skips_tasks_at_failure_limit(kanban_home):
 
 def test_recompute_ready_recovers_below_limit(kanban_home):
     """recompute_ready auto-recovers blocked tasks that haven't hit the
-    failure limit yet — the counter is preserved across recovery."""
+    failure limit yet — the counter is preserved across recovery.
+    (DEFAULT_FAILURE_LIMIT is now 1, so the below-limit case needs an
+    explicit caller limit; the default gate is covered by
+    test_recompute_ready_honours_dispatcher_failure_limit.)"""
     with kb.connect() as conn:
         t = kb.create_task(conn, title="task", assignee="a")
         kb.claim_task(conn, t)
-        # One failure, below the default limit of 2.
+        # One failure, below the explicit limit of 2.
         kb._record_task_failure(
             conn, t, error="budget exhausted 1",
             outcome="timed_out", release_claim=True, end_run=True,
@@ -1268,7 +1276,7 @@ def test_recompute_ready_recovers_below_limit(kanban_home):
         )
         conn.commit()
 
-        promoted = kb.recompute_ready(conn)
+        promoted = kb.recompute_ready(conn, failure_limit=2)
         assert promoted == 1
         task = kb.get_task(conn, t)
         assert task.status == "ready"
@@ -1737,8 +1745,9 @@ def test_dispatch_spawn_failure_releases_claim(kanban_home, all_assignees_spawna
     with kb.connect() as conn:
         t = kb.create_task(conn, title="boom", assignee="alice")
         kb.dispatch_once(conn, spawn_fn=boom)
-        # Must return to ready so the next tick can retry.
-        assert kb.get_task(conn, t).status == "ready"
+        # First spawn failure trips the breaker (DEFAULT_FAILURE_LIMIT=1):
+        # the task is blocked and its claim is released.
+        assert kb.get_task(conn, t).status == "blocked"
         assert kb.get_task(conn, t).claim_lock is None
 
 
