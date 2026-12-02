@@ -111,6 +111,10 @@ def test_circuit_breaker_block_still_auto_promotes(kanban_home: Path) -> None:
     must get auto-promoted when its parents complete — preserves the
     pre-#28712 recovery semantics for genuinely transient failures.
 
+    (DEFAULT_FAILURE_LIMIT is now 1, so the below-limit case needs an
+    explicit caller limit of 2 here; the default gate's at-limit
+    behavior is pinned by the complementary case below.)
+
     The complementary case — a block whose failure count has *reached*
     the limit must stay blocked — is covered by
     ``test_kanban_db.py::test_recompute_ready_skips_tasks_at_failure_limit``
@@ -126,7 +130,7 @@ def test_circuit_breaker_block_still_auto_promotes(kanban_home: Path) -> None:
         # Simulate a transient circuit-breaker / direct triage that flips
         # status without emitting a ``blocked`` event — exactly what
         # ``_record_task_failure`` does below the limit.  One failure is
-        # under the default limit (2), so recovery is still correct.
+        # under the explicit limit (2), so recovery is still correct.
         conn.execute(
             "UPDATE tasks SET status='blocked', consecutive_failures=1, "
             "last_failure_error='transient error' WHERE id=?",
@@ -134,7 +138,7 @@ def test_circuit_breaker_block_still_auto_promotes(kanban_home: Path) -> None:
         )
         conn.commit()
 
-        promoted = kb.recompute_ready(conn)
+        promoted = kb.recompute_ready(conn, failure_limit=2)
         assert promoted == 1
         task = kb.get_task(conn, child)
         assert task.status == "ready"
