@@ -1647,6 +1647,27 @@ def connect(
         return conn
 
     with _cross_process_init_lock(path):
+        # Read-only file/sidecar preflight (port of kilocode#12508) —
+        # repair-or-refuse before the header/integrity probes so a stray
+        # read-only kanban.db fails with an actionable message instead of
+        # "attempt to write a readonly database" mid-init.
+        # NOTE (dispatch-pool-split): this tree's hermes_state predates
+        # preflight_db_writability (the import landed in kanban_db via
+        # 46a064f35d, but the function is defined in hermes_state only on
+        # newer trees) — without the guard, every DB open raises
+        # ImportError. Skip the preflight when the name is absent,
+        # restoring the pre-46a064f35d open path; when the function exists
+        # the import succeeds and the check runs as intended.
+        try:
+            from hermes_state import preflight_db_writability
+        except ImportError:  # pragma: no cover - old-tree fallback
+            _log.warning(
+                "kanban DB %s: preflight_db_writability unavailable in this "
+                "tree; opening without the read-only preflight.",
+                path,
+            )
+        else:
+            preflight_db_writability(path, db_label=f"kanban.db ({path.name})")
         # Cheap byte-level check first — catches the #29507 TLS-overwrite shape
         # and other invalid-header cases without opening a sqlite connection.
         _validate_sqlite_header(path)
@@ -5403,6 +5424,14 @@ class DispatchResult:
     operator-actionable failure. Tracked separately so health telemetry
     can distinguish "real stuck" (nothing spawned but spawnable work
     available) from "correctly idle" (nothing spawnable in the queue)."""
+    skipped_cap_exempt: list[str] = field(default_factory=list)
+    """Ready/review task ids skipped because their assignee is in
+    ``kanban.cap_exempt_profiles``. These tasks are dispatched externally
+    (e.g. the hermes-muse bridge claim loop), never by this dispatcher.
+    NOTE (B3): no cap-exempt skip path exists on main yet, so this is
+    always empty here — the field carries the telemetry contract so the
+    gateway tick-result log and the CLI ``--json`` output can report the
+    count, and it is populated when the cap-exempt feature lands."""
     skipped_per_profile_capped: list[tuple[str, str, int]] = field(default_factory=list)
     """Tasks deferred this tick because their assignee is already at
     ``kanban.max_in_progress_per_profile`` (#21582). Each entry is
@@ -5437,6 +5466,18 @@ class DispatchResult:
     DB writes this tick — the lock holder is making progress on the same
     board. This is the steady-state signal that a single-writer guard is
     actively preventing two dispatchers from racing on ``kanban.db``."""
+
+    memory_pressure: Optional[str] = None
+    """System memory pressure observed at spawn time when the memory guard
+    restricted this tick (OOF-30/OOF-77): ``"critical"`` — no new workers
+    were spawned this tick; ``"elevated"`` — at most one new worker was
+    spawned. ``None`` when memory was fine/unknown and the guard imposed
+    no restriction. Reclaim/promotion bookkeeping still ran either way;
+    deferred tasks stay queued for the next tick.
+    NOTE (B3 rebase): no dispatch path on main sets this yet, so it is
+    None here — the field carries the telemetry contract so the gateway
+    tick-result log and the CLI ``--json`` output can report it, and it
+    is populated when the memory-guard setter lands."""
 
 
 # Bounded registry of recently-reaped worker child exits, populated by the
