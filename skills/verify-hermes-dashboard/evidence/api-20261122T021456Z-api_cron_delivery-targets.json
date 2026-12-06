@@ -1,0 +1,5 @@
+{
+  "path": "/api/cron/delivery-targets",
+  "status": 200,
+  "body": "{\"targets\":[{\"id\":\"local\",\"name\":\"Local (save only)\",\"home_target_set\":true,\"home_env_var\":null},{\"id\":\"telegram\",\"name\":\"Telegram\",\"home_target_set\":true,\"home_env_var\":\"TELEGRAM_HOME_CHANNEL\"}]}"
+}

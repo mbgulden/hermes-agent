@@ -1,0 +1,5 @@
+{
+  "path": "/api/mcp/servers",
+  "status": 200,
+  "body": "{\"servers\":[{\"name\":\"gdrive\",\"transport\":\"stdio\",\"url\":null,\"command\":\"/home/ubuntu/work/local-gdrive-mcp/node_wrapper.sh\",\"args\":[\"/home/ubuntu/work/local-gdrive-mcp/server.js\"],\"env\":{},\"auth\":null,\"enabled\":true,\"tools\":null},{\"name\":\"hd\",\"transport\":\"stdio\",\"url\":null,\"command\":\"/home/ubuntu/.local/share/pipx/venvs/hermes-agent/bin/python\",\"args\":[\"/home/ubuntu/work/OpenHumanDesignMCP/hd-mcp-server/src/mcp_server.py\"],\"env\":{},\"auth\":null,\"enabled\":true,\"tools\":null},{\"name\":\"journal\",\"transport\":\"stdio\",\"url\":null,\"command\":\"/home/ubuntu/.local/share/pipx/venvs/hermes-agent/bin/python\",\"args\":[\"/home/ubuntu/work/journal-mcp-server/server.py\"],\"env\":{},\"auth\":null,\"enabled\":true,\"tools\":null},{\"name\":\"okf\",\"transport\":\"stdio\",\"url\":null,\"command\":\"/home/ubuntu/.local/share/pipx/venvs/hermes-agent/bin/python\",\"args\":[\"/home/ubuntu/work/okf-mcp-server/server.py\"],\"env\":{},\"auth\":null,\"enabled\":true,\"tools\":null}]}"
+}

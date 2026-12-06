@@ -1,0 +1,5 @@
+{
+  "path": "/api/portal",
+  "status": 200,
+  "body": "{\"logged_in\":false,\"portal_url\":null,\"inference_url\":null,\"provider\":\"qwen27b-fred-local\",\"subscription_url\":\"https://portal.nousresearch.com/manage-subscription\",\"features\":[{\"label\":\"Web tools\",\"state\":\"tavily\"},{\"label\":\"Image generation\",\"state\":\"not configured\"},{\"label\":\"Video generation\",\"state\":\"not configured\"},{\"label\":\"OpenAI TTS\",\"state\":\"Edge TTS\"},{\"label\":\"Speech-to-text\",\"state\":\"Local faster-whisper\"},{\"label\":\"Browser automation\",\"state\":\"Local browser\"},{\"label\":\"Modal execution\",\"state\":\"local\"}]}"
+}

@@ -344,6 +344,7 @@ def _fire_dispatch_tick_hook(
             result.skipped_per_profile_capped,
             result.skipped_unassigned,
             result.skipped_nonspawnable,
+            result.skipped_cap_exempt,
         )):
             outcome = "idle"
         invoke_hook(
@@ -365,6 +366,14 @@ def _fire_dispatch_tick_hook(
 # ``HERMES_KANBAN_CLAIM_TTL_SECONDS`` to raise the default claim window for
 # long single-call MCP workflows.
 DEFAULT_CLAIM_TTL_SECONDS = 15 * 60
+
+# Every task carries a runtime cap. An author who sets none gets this
+# default (4h): create_task() normalizes None to it, and the tasks
+# table DDL carries it as the column DEFAULT for any writer that
+# bypasses the kernel. Without it, a capless task silently opts out
+# of the dispatcher reap, the checkpoint warning tiers, the movement
+# signal, and every other cap-keyed protection (2026-11-10 build).
+DEFAULT_MAX_RUNTIME_SECONDS = 14400
 
 # If a worker's PID is still alive but its ``last_heartbeat_at`` is
 # older than this when ``release_stale_claims`` runs, treat the worker
@@ -1377,7 +1386,7 @@ CREATE TABLE IF NOT EXISTS tasks (
     worker_pid           INTEGER,
     -- Short excerpt of the most recent failure's error text.
     last_failure_error   TEXT,
-    max_runtime_seconds  INTEGER,
+    max_runtime_seconds  INTEGER DEFAULT 14400,
     last_heartbeat_at    INTEGER,
     -- Pointer into task_runs for the currently-active run (NULL if no
     -- run is in-flight). Denormalised for cheap reads.
@@ -2431,8 +2440,23 @@ def connect(
         # repair-or-refuse before the header/integrity probes so a stray
         # read-only kanban.db fails with an actionable message instead of
         # "attempt to write a readonly database" mid-init.
-        from hermes_state import preflight_db_writability
-        preflight_db_writability(path, db_label=f"kanban.db ({path.name})")
+        # NOTE (dispatch-pool-split): this tree's hermes_state predates
+        # preflight_db_writability (the import landed in kanban_db via
+        # 46a064f35d, but the function is defined in hermes_state only on
+        # newer trees) — without the guard, every DB open raises
+        # ImportError. Skip the preflight when the name is absent,
+        # restoring the pre-46a064f35d open path; when the function exists
+        # the import succeeds and the check runs as intended.
+        try:
+            from hermes_state import preflight_db_writability
+        except ImportError:  # pragma: no cover - old-tree fallback
+            _log.warning(
+                "kanban DB %s: preflight_db_writability unavailable in this "
+                "tree; opening without the read-only preflight.",
+                path,
+            )
+        else:
+            preflight_db_writability(path, db_label=f"kanban.db ({path.name})")
         # Cheap byte-level check first — catches the #29507 TLS-overwrite shape
         # and other invalid-header cases without opening a sqlite connection.
         _validate_sqlite_header(path)
@@ -2615,7 +2639,7 @@ def _migrate_add_optional_columns(conn: sqlite3.Connection) -> None:
             )
     if "max_runtime_seconds" not in cols:
         _add_column_if_missing(
-            conn, "tasks", "max_runtime_seconds", "max_runtime_seconds INTEGER"
+            conn, "tasks", "max_runtime_seconds", "max_runtime_seconds INTEGER DEFAULT 14400"
         )
     if "last_heartbeat_at" not in cols:
         _add_column_if_missing(
@@ -3306,7 +3330,9 @@ def create_task(
 
     ``max_runtime_seconds`` caps how long a worker may run before the
     dispatcher SIGTERMs (then SIGKILLs after a grace window) and
-    re-queues the task. ``None`` means no cap (default).
+    re-queues the task. ``None`` (the default) resolves to
+    ``DEFAULT_MAX_RUNTIME_SECONDS`` (14400s) — every task carries a
+    cap; pass an explicit value for a different one.
 
     ``skills`` is an optional list of skill names to force-load into
     the worker when dispatched. Stored as JSON; the dispatcher passes
@@ -3335,6 +3361,8 @@ def create_task(
     count is derived from ``body`` by ``_derive_creation_counts``; an
     explicit kwarg always wins over the parse.
     """
+    if max_runtime_seconds is None:
+        max_runtime_seconds = DEFAULT_MAX_RUNTIME_SECONDS
     model_override = (model_override or "").strip() or None
     provider_override = (provider_override or "").strip() or None
     reasoning_effort = normalize_reasoning_effort(reasoning_effort)
@@ -4972,6 +5000,26 @@ def claim_task(
                  WHERE id = ? AND ended_at IS NULL
                 """,
                 (now, int(stale["current_run_id"])),
+            )
+            # The run this lock belonged to is ended by now (closed just
+            # above, or by an earlier claim attempt that left the task-row
+            # lock behind - the stuck shape the bridge retry ladder can
+            # produce by flipping a running task back to ready without
+            # clearing the lock). A ready task whose current run is ended
+            # holds a dead lock: clear the task-row lock fields in the
+            # same txn so the CAS below can succeed. A genuinely live run
+            # implies status='running', so this block never fires for it
+            # and the live-claim guard is unchanged.
+            conn.execute(
+                """
+                UPDATE tasks
+                   SET claim_lock = NULL, claim_expires = NULL,
+                       current_run_id = NULL, worker_pid = NULL,
+                       last_heartbeat_at = NULL
+                 WHERE id = ? AND status = 'ready'
+                   AND current_run_id = ?
+                """,
+                (task_id, int(stale["current_run_id"])),
             )
         cur = conn.execute(
             """
@@ -8262,7 +8310,7 @@ def schedule_task(
 # dispatcher stops retrying and parks the task in ``blocked`` with a reason so
 # a human can investigate. Prevents retry storms when a worker repeatedly times
 # out, crashes, or cannot spawn.
-DEFAULT_FAILURE_LIMIT = 2
+DEFAULT_FAILURE_LIMIT = 1
 # Legacy alias — callers / tests still reference the old name.
 DEFAULT_SPAWN_FAILURE_LIMIT = DEFAULT_FAILURE_LIMIT
 
@@ -8339,6 +8387,12 @@ class DispatchResult:
     operator-actionable failure. Tracked separately so health telemetry
     can distinguish "real stuck" (nothing spawned but spawnable work
     available) from "correctly idle" (nothing spawnable in the queue)."""
+    skipped_cap_exempt: list[str] = field(default_factory=list)
+    """Ready/review task ids skipped because their assignee is in
+    ``kanban.cap_exempt_profiles``. These tasks are dispatched externally
+    (e.g. the hermes-muse bridge claim loop), never by this dispatcher.
+    Tracked so telemetry shows the exemption is actively filtering, not
+    silently dropping work."""
     skipped_per_profile_capped: list[tuple[str, str, int]] = field(default_factory=list)
     """Tasks deferred this tick because their assignee is already at
     ``kanban.max_in_progress_per_profile`` (#21582). Each entry is
@@ -9090,6 +9144,14 @@ def _error_fingerprint(error_text: str) -> str:
 # precedence ``_record_task_failure`` documents for every other failure kind.
 _PROTOCOL_VIOLATION_FAILURE_LIMIT = 3
 
+# Bound for consecutive PID-death crashes (worker killed / nonzero exit /
+# vanished PID) before the circuit breaker trips — mirrors the
+# protocol-violation bound. Below the bound a crash is a crash, not a task
+# failure: the task stays ``ready`` for re-dispatch without consuming the
+# unified ``consecutive_failures`` budget. Task-caused failures still trip
+# on ``DEFAULT_FAILURE_LIMIT`` (1).
+_PID_DEATH_FAILURE_LIMIT = 3
+
 # How far back to walk a task's closed runs when counting the violation
 # streak. The streak trips at a handful of violations, so anything beyond a
 # few dozen rows (violations interleaved with neutral rate-limited requeues)
@@ -9141,6 +9203,65 @@ def _protocol_violation_streak(conn: sqlite3.Connection, task_id: str) -> int:
             if not is_violation:
                 is_violation = "protocol violation" in (row["error"] or "")
             if is_violation:
+                streak += 1
+                continue
+        break
+    return streak
+
+
+# Matches the three PID-death error spellings ``detect_crashed_workers``
+# stamps (kanban_db.py error_text): "pid N exited with code N",
+# "pid N killed by signal N", "pid N not alive". Fallback for runs whose
+# metadata carries no ``exit_kind`` (kind "unknown" records none).
+_PID_DEATH_ERROR_RE = re.compile(
+    r"pid \d+ (exited with code \d+|killed by signal \d+|not alive)"
+)
+
+
+def _pid_death_streak(conn: sqlite3.Connection, task_id: str) -> int:
+    """Count the task's trailing run of PID-death crashes.
+
+    Mirrors ``_protocol_violation_streak``: walks the task's closed runs
+    newest-first — including the crash run ``detect_crashed_workers`` just
+    closed — and counts how many in a row were PID-death crashes:
+
+    * ``rate_limited`` runs are neutral and skipped, exactly as in the
+      violation streak.
+    * A PID-death crash is recognized by the ``exit_kind`` marker
+      (``signaled`` / ``nonzero_exit``) that ``detect_crashed_workers``
+      stamps into the run metadata, with the three error-text spellings
+      as a fallback for ``unknown``-kind runs (which record no exit_kind).
+    * Any other closed run (completed, protocol violation, timeout, spawn
+      failure, reclaim, ...) breaks the streak, so the bounded retry
+      budget counts ONLY PID-death crashes — mixed failure kinds can
+      neither consume nor extend it.
+    """
+    streak = 0
+    rows = conn.execute(
+        "SELECT outcome, error, metadata FROM task_runs "
+        "WHERE task_id = ? AND ended_at IS NOT NULL "
+        "ORDER BY id DESC LIMIT ?",
+        (task_id, _PROTOCOL_VIOLATION_SCAN_LIMIT),
+    ).fetchall()
+    for row in rows:
+        outcome = row["outcome"] or ""
+        if outcome == "rate_limited":
+            continue
+        if outcome == "crashed":
+            is_pid_death = False
+            raw_meta = row["metadata"]
+            if raw_meta:
+                try:
+                    is_pid_death = json.loads(raw_meta).get("exit_kind") in (
+                        "signaled", "nonzero_exit",
+                    )
+                except (ValueError, TypeError):
+                    is_pid_death = False
+            if not is_pid_death:
+                is_pid_death = bool(
+                    _PID_DEATH_ERROR_RE.search(row["error"] or "")
+                )
+            if is_pid_death:
                 streak += 1
                 continue
         break
@@ -9357,11 +9478,6 @@ def detect_crashed_workers(conn: sqlite3.Connection) -> list[str]:
     # crashes still trip immediately.
     auto_blocked: list[str] = []
     if crash_details:
-        # Fingerprint errors to detect systemic failures.
-        _fp_counts: dict[str, int] = {}
-        for _, _, _, _, err_text in crash_details:
-            fp = _error_fingerprint(err_text)
-            _fp_counts[fp] = _fp_counts.get(fp, 0) + 1
         for tid, pid, claimer, protocol_violation, error_text in crash_details:
             if protocol_violation:
                 streak = _protocol_violation_streak(conn, tid)
@@ -9409,16 +9525,61 @@ def detect_crashed_workers(conn: sqlite3.Connection) -> list[str]:
                 if tripped:
                     auto_blocked.append(tid)
                 continue
-            fp = _error_fingerprint(error_text)
-            is_systemic = _fp_counts.get(fp, 0) >= 3
+            # PID-death crash (worker killed / nonzero exit / vanished
+            # PID): a crash, not a task failure. Bounded retry mirroring
+            # the protocol-violation path — below the bound the task stays
+            # ready for re-dispatch without consuming the unified failure
+            # budget; at the bound the breaker trips. A per-task
+            # ``max_retries`` overrides the crash bound with the same top
+            # precedence it has for every other failure kind.
+            streak = _pid_death_streak(conn, tid)
+            trow = conn.execute(
+                "SELECT max_retries FROM tasks WHERE id = ?", (tid,),
+            ).fetchone()
+            if trow is None:
+                continue  # task deleted mid-loop
+            task_override = (
+                trow["max_retries"] if "max_retries" in trow.keys() else None
+            )
+            crash_limit = (
+                int(task_override)
+                if task_override is not None
+                else _PID_DEATH_FAILURE_LIMIT
+            )
+            if streak < crash_limit:
+                # Below budget: the task is already back at ``ready``
+                # (respawn allowed). Stamp the failure error so the board
+                # UI and the retry worker's context carry the crash
+                # message; deliberately no ``_record_task_failure`` call
+                # — a below-budget crash must not consume the unified
+                # failure budget, just as a below-budget violation
+                # doesn't consume it.
+                with write_txn(conn):
+                    conn.execute(
+                        "UPDATE tasks SET last_failure_error = ? "
+                        "WHERE id = ?",
+                        (error_text[:500], tid),
+                    )
+                continue
+            # Streak reached the bound: trip the breaker. ``force_trip``
+            # skips the threshold resolution inside
+            # ``_record_task_failure`` because the decision — including
+            # the per-task ``max_retries`` override — was already made
+            # against the crash streak above.
             tripped = _record_task_failure(
                 conn, tid,
                 error=error_text,
                 outcome="crashed",
-                failure_limit=1 if is_systemic else None,
+                failure_limit=crash_limit,
+                force_trip=True,
                 release_claim=False,
                 end_run=False,
-                event_payload_extra={"pid": pid, "claimer": claimer},
+                event_payload_extra={
+                    "pid": pid,
+                    "claimer": claimer,
+                    "pid_death_crashes": streak,
+                    "pid_death_crash_limit": crash_limit,
+                },
             )
             if tripped:
                 auto_blocked.append(tid)
@@ -10016,8 +10177,63 @@ def configured_max_in_progress() -> Optional[int]:
     return ival if ival >= 1 else None
 
 
-def count_running_tasks(conn: sqlite3.Connection) -> int:
+def _normalize_cap_exempt_profiles(value) -> frozenset:
+    """Normalize ``kanban.cap_exempt_profiles`` to a frozenset of profile names.
+
+    Accepts an iterable of strings (list, tuple, frozenset) or ``None``
+    (unset). Blank and non-string entries are dropped. ``None``/empty/
+    invalid input all normalize to the empty set, which reproduces the
+    pre-feature behavior exactly — the rollback guarantee.
+    """
+    if value is None:
+        return frozenset()
+    if isinstance(value, str):
+        # A bare string in config is the operator naming a single profile
+        # (a common YAML footgun) — accept it as a one-element list rather
+        # than iterating it per-character.
+        return frozenset({value.strip()}) if value.strip() else frozenset()
+    try:
+        return frozenset(
+            str(entry).strip()
+            for entry in value
+            if isinstance(entry, str) and str(entry).strip()
+        )
+    except TypeError:
+        return frozenset()
+
+
+def configured_cap_exempt_profiles() -> frozenset:
+    """Read ``kanban.cap_exempt_profiles`` from config.
+
+    Profiles named here are excluded from the running-task count that
+    budgets ``max_spawn`` / ``max_in_progress`` spawns, and the dispatcher
+    never spawns their ready/review tasks — those tasks are claimed
+    externally (e.g. the hermes-muse bridge claim loop marks them running
+    with no host worker process, so counting them starves the fleet while
+    holding no box resources). Empty set = every task counts and spawns
+    exactly as before. Shared by every dispatch entry point so the
+    CLI, gateway watcher, and standalone daemon agree.
+    """
+    try:
+        from hermes_cli.config import load_config_readonly
+        raw = (load_config_readonly() or {}).get("kanban", {}).get(
+            "cap_exempt_profiles"
+        )
+    except Exception:
+        return frozenset()
+    return _normalize_cap_exempt_profiles(raw)
+
+
+def count_running_tasks(
+    conn: sqlite3.Connection,
+    cap_exempt_profiles=None,
+) -> int:
     """Return the number of tasks currently in ``status='running'``.
+
+    ``cap_exempt_profiles`` (an iterable of profile names, or None for the
+    full count) excludes externally-claimed tasks — e.g. muse bridge claims
+    that sit in ``running`` with no host worker process — from the count,
+    so they no longer consume the max_spawn / max_in_progress budget.
 
     Used by the gateway's multi-board sweep to account for workers on
     OTHER boards against the host-level concurrency budget (OOF-30): the
@@ -10026,7 +10242,15 @@ def count_running_tasks(conn: sqlite3.Connection) -> int:
     board must not brick dispatch on healthy ones (corruption is handled
     separately by the watcher's quarantine logic).
     """
+    exempt = _normalize_cap_exempt_profiles(cap_exempt_profiles)
     try:
+        if exempt:
+            rows = conn.execute(
+                "SELECT assignee FROM tasks WHERE status = 'running'"
+            ).fetchall()
+            return sum(
+                1 for r in rows if not (r["assignee"] in exempt)
+            )
         return int(
             conn.execute(
                 "SELECT COUNT(*) FROM tasks WHERE status = 'running'"
@@ -10036,7 +10260,10 @@ def count_running_tasks(conn: sqlite3.Connection) -> int:
         return 0
 
 
-def count_running_tasks_other_boards(board: Optional[str] = None) -> int:
+def count_running_tasks_other_boards(
+    board: Optional[str] = None,
+    cap_exempt_profiles=None,
+) -> int:
     """Total ``running`` tasks across every board EXCEPT ``board``.
 
     The concurrency caps bound the HOST (workers are OS processes sharing
@@ -10048,8 +10275,11 @@ def count_running_tasks_other_boards(board: Optional[str] = None) -> int:
     Boards are matched by resolved DB path, so the ``HERMES_KANBAN_DB``
     override (which pins every board to one file) naturally yields 0.
     Fails open per board: one broken/corrupt board must not brick dispatch
-    on the healthy ones.
+    on the healthy ones. ``cap_exempt_profiles`` (or None) is applied to
+    every per-board count so the host-level math stays consistent with the
+    current board's budget count.
     """
+    exempt = _normalize_cap_exempt_profiles(cap_exempt_profiles)
     try:
         current_path = str(kanban_db_path(board=board).expanduser().resolve())
     except Exception:
@@ -10070,7 +10300,7 @@ def count_running_tasks_other_boards(board: Optional[str] = None) -> int:
                 continue
             other = connect(board=slug)
             try:
-                total += count_running_tasks(other)
+                total += count_running_tasks(other, cap_exempt_profiles=exempt)
             finally:
                 try:
                     other.close()
@@ -10116,6 +10346,7 @@ def dispatch_once(
     board: Optional[str] = None,
     default_assignee: Optional[str] = None,
     max_in_progress_per_profile: Optional[int] = None,
+    cap_exempt_profiles: Optional[frozenset] = None,
     reconcile_orphans: bool = True,
 ) -> DispatchResult:
     """Run one dispatcher tick under the board's single-writer lock.
@@ -10151,6 +10382,7 @@ def dispatch_once(
             board=board,
             default_assignee=default_assignee,
             max_in_progress_per_profile=max_in_progress_per_profile,
+            cap_exempt_profiles=cap_exempt_profiles,
             reconcile_orphans=reconcile_orphans,
         )
         _fire_dispatch_tick_hook(result, board=board, dry_run=dry_run)
@@ -10171,6 +10403,7 @@ def dispatch_once(
                 board=board,
                 default_assignee=default_assignee,
                 max_in_progress_per_profile=max_in_progress_per_profile,
+                cap_exempt_profiles=cap_exempt_profiles,
                 reconcile_orphans=reconcile_orphans,
             )
             # Still under the dispatch lock: run the periodic PASSIVE WAL
@@ -10198,6 +10431,7 @@ def _dispatch_once_locked(
     board: Optional[str] = None,
     default_assignee: Optional[str] = None,
     max_in_progress_per_profile: Optional[int] = None,
+    cap_exempt_profiles: Optional[frozenset] = None,
     reconcile_orphans: bool = True,
 ) -> DispatchResult:
     """Run one dispatcher tick.
@@ -10269,6 +10503,25 @@ def _dispatch_once_locked(
     result.timed_out = enforce_max_runtime(conn)
     result.promoted = recompute_ready(conn, failure_limit=failure_limit)
 
+    # Pool split: normalize the exemption set once. Profiles named in
+    # kanban.cap_exempt_profiles are claimed externally (e.g. the
+    # hermes-muse bridge claim loop) — they sit in 'running' with no host
+    # worker process, so they must not consume the fleet's dispatch
+    # budget, and the dispatcher must never spawn them. An empty/None set
+    # reproduces the pre-feature behavior exactly (rollback guarantee).
+    #
+    # When the caller did not pass an explicit set (None), resolve it from
+    # config here so EVERY dispatch entry point honors the key without
+    # each one having to read it: the gateway watcher (which currently
+    # passes max_in_progress but not this kwarg), the standalone daemon,
+    # and any future caller all get the split automatically. Callers that
+    # pass an explicit set (including the empty set, from the CLI) are
+    # honored verbatim so tests and one-off callers can override config.
+    if cap_exempt_profiles is None:
+        _cap_exempt = configured_cap_exempt_profiles()
+    else:
+        _cap_exempt = _normalize_cap_exempt_profiles(cap_exempt_profiles)
+
     # Count tasks already running so max_spawn enforces concurrency rather
     # than a per-tick spawn budget. See the docstring above for the full
     # rationale; the short version is that a 60-second tick interval with a
@@ -10276,10 +10529,16 @@ def _dispatch_once_locked(
     # board, since "running" tasks aren't reclaimed by completion alone —
     # they sit in status='running' until the worker calls
     # kanban_complete/kanban_block (or the dispatcher TTL-reclaims them).
+    # Exempt (externally-claimed) tasks are excluded from the count: they
+    # hold no box worker, no GPU, no worker memory, so counting them
+    # starved the fleet (the Nov 22 incident: 4 of 11 running rows were
+    # muse claims while ned had 6 ready tasks with no slot).
     running_count = 0
     spawn_budget: Optional[int] = None
     if max_spawn is not None or max_in_progress is not None:
-        running_count = count_running_tasks(conn)
+        running_count = count_running_tasks(
+            conn, cap_exempt_profiles=_cap_exempt
+        )
 
     # Convert any concurrency caps into a shared additional-spawns budget
     # for this tick. Both ready and review loops consume from the same
@@ -10300,7 +10559,9 @@ def _dispatch_once_locked(
     # this, N active boards multiply the cap by N — exactly the fan-out
     # the memory-derived default exists to prevent.
     if max_in_progress is not None:
-        total_running = running_count + count_running_tasks_other_boards(board)
+        total_running = running_count + count_running_tasks_other_boards(
+            board, cap_exempt_profiles=_cap_exempt
+        )
         if total_running >= max_in_progress:
             return result
         remaining = max_in_progress - total_running
@@ -10359,14 +10620,23 @@ def _dispatch_once_locked(
     def _any_spawnable_review() -> bool:
         if not review_rows:
             return False
+        # Pool split: a review row for an exempt assignee is dispatched
+        # externally and never spawns from here — reserving a budget slot
+        # for it only would starve the ready lane. Filter first.
+        spawnable_rows = [
+            row for row in review_rows
+            if not (_cap_exempt and row["assignee"] in _cap_exempt)
+        ]
+        if not spawnable_rows:
+            return False
         try:
             from hermes_cli.profiles import profile_exists as _rpe
         except Exception:
             # Profiles module unavailable (test stubs, exotic envs) —
             # assume spawnable, matching the review loop's own fallback.
-            return any(row["assignee"] for row in review_rows)
+            return any(row["assignee"] for row in spawnable_rows)
         return any(
-            row["assignee"] and _rpe(row["assignee"]) for row in review_rows
+            row["assignee"] and _rpe(row["assignee"]) for row in spawnable_rows
         )
 
     ready_budget = spawn_budget
@@ -10456,6 +10726,16 @@ def _dispatch_once_locked(
             else:
                 result.skipped_unassigned.append(row["id"])
                 continue
+        # Pool split (kanban.cap_exempt_profiles): tasks for exempt
+        # assignees are claimed externally (e.g. the hermes-muse bridge
+        # claim loop) — never spawn them, and record the skip so
+        # telemetry shows the exemption actively filtering rather than
+        # silently dropping work. Placed AFTER the default_assignee
+        # handling so an unassigned task auto-assigned to an exempt
+        # profile is filtered here too.
+        if _cap_exempt and row_assignee in _cap_exempt:
+            result.skipped_cap_exempt.append(row["id"])
+            continue
         # Explicit non-spawnable terminal lanes (#kanban-dead-claim 2026-11-19).
         # These assignees have no spawn target on this host: the control-plane
         # lane `muse` is pulled by the Muse-side bridge, never by a Hermes
@@ -10635,6 +10915,12 @@ def _dispatch_once_locked(
             break
         if not row["assignee"]:
             result.skipped_unassigned.append(row["id"])
+            continue
+        # Pool split (kanban.cap_exempt_profiles): review tasks for
+        # exempt assignees are dispatched externally, same as the ready
+        # loop above.
+        if _cap_exempt and row["assignee"] in _cap_exempt:
+            result.skipped_cap_exempt.append(row["id"])
             continue
         try:
             from hermes_cli.profiles import profile_exists

@@ -56,6 +56,7 @@ class CronScheduler(ABC):
         adapters: Any = None,
         loop: Any = None,
         interval: int = 60,
+        **kwargs: Any,
     ) -> None:
         """Begin firing due jobs.
 
@@ -108,6 +109,15 @@ class CronScheduler(ABC):
         """Converge the external registry toward jobs.json (the desired state):
         arm missing one-shots, cancel orphaned ones, re-arm changed times.
         Built-in: no-op."""
+        return None
+
+    def register_job(self, job: dict) -> None:
+        """Arm one newly created job with the provider's trigger machinery.
+
+        Called by ``create_job_with_scheduler_registration`` after the job is
+        persisted. Built-in: no-op (the ticker re-reads jobs.json on every
+        tick, so there is nothing to arm). External providers (e.g. Chronos)
+        override this to provision the schedule with the remote scheduler."""
         return None
 
 
@@ -163,7 +173,7 @@ class InProcessCronScheduler(CronScheduler):
     def name(self) -> str:
         return "builtin"
 
-    def start(self, stop_event, *, adapters=None, loop=None, interval=60):
+    def start(self, stop_event, *, adapters=None, loop=None, interval=60, **kwargs):
         import logging
         from cron.scheduler import tick as cron_tick
         from cron.jobs import record_ticker_heartbeat
@@ -192,3 +202,8 @@ class InProcessCronScheduler(CronScheduler):
             # "actually firing jobs" (#32612, #32895).
             record_ticker_heartbeat(success=ok)
             stop_event.wait(interval)
+
+
+def scheduler_for_profile_mode(provider: "CronScheduler", multiplex_profiles: bool = False) -> "CronScheduler":
+    """Return the cron scheduler provider appropriate for profile mode."""
+    return provider

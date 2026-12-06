@@ -1,0 +1,5 @@
+{
+  "path": "/api/curator",
+  "status": 200,
+  "body": "{\"enabled\":true,\"paused\":false,\"interval_hours\":24,\"last_run_at\":\"2026-11-21T02:54:35.267439+00:00\",\"min_idle_hours\":2.0,\"stale_after_days\":14,\"archive_after_days\":30}"
+}

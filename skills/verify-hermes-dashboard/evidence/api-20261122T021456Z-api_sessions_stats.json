@@ -1,0 +1,5 @@
+{
+  "path": "/api/sessions/stats",
+  "status": 200,
+  "body": "{\"total\":1150,\"active_store\":1150,\"archived\":0,\"messages\":117375,\"by_source\":{\"cli\":516,\"cron\":174,\"telegram\":161,\"prismatic-agent-bus\":63,\"kanban\":63,\"webhook\":5,\"slack\":4,\"prismatic-direct\":1}}"
+}

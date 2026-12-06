@@ -1,0 +1,5 @@
+name: prismatic_telemetry
+version: "1.0.0"
+description: "Universal live tool call and telemetry streaming hook for Prismatic Engine"
+author: "Antigravity & Prismatic Team"
+enabled_by_default: true

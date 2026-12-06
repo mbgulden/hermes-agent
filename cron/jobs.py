@@ -789,6 +789,9 @@ def create_job(
     workdir: Optional[str] = None,
     no_agent: bool = False,
     attach_to_session: Optional[bool] = None,
+    monitor_script: Optional[str] = None,
+    monitor_url: Optional[str] = None,
+    reasoning_effort: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
     Create a new cron job.
@@ -973,6 +976,15 @@ def create_job(
     # global cron.mirror_delivery config, default off).
     if normalized_attach is not None:
         job["attach_to_session"] = normalized_attach
+    # Persist the change-detection monitor source (monitor_script / monitor_url)
+    # when set. These gate agent runs to fire only on output change (see
+    # cronjob_tools / scheduler). Absent by default so pre-existing jobs and the
+    # common case stay byte-identical.
+    for _mk, _mv in (("monitor_script", monitor_script), ("monitor_url", monitor_url)):
+        if isinstance(_mv, str) and _mv.strip():
+            job[_mk] = _mv.strip()
+    if isinstance(reasoning_effort, str) and reasoning_effort.strip():
+        job["reasoning_effort"] = reasoning_effort.strip()
 
     with _jobs_lock():
         jobs = load_jobs()
@@ -1292,7 +1304,7 @@ def _machine_id() -> str:
     return f"{host}:{os.getpid()}"
 
 
-def claim_job_for_fire(job_id: str, *, claim_ttl_seconds: int = 300) -> bool:
+def claim_job_for_fire(job_id: str, *, claim_ttl_seconds: int = 300, return_job: bool = False):
     """Atomically claim a job for a single external 'fire' (multi-machine
     at-most-once). Returns True iff THIS caller won the claim.
 
@@ -1336,7 +1348,10 @@ def claim_job_for_fire(job_id: str, *, claim_ttl_seconds: int = 300) -> bool:
                 if nxt:
                     job["next_run_at"] = nxt
             save_jobs(jobs)
-            return True
+            # ``return_job=True`` (the cronjob run-now / background-dispatch
+            # path) needs the full record to hand to ``run_one_job``; the
+            # external-provider fire path still gets plain True.
+            return copy.deepcopy(job) if return_job else True
         return False
 
 
@@ -1691,3 +1706,75 @@ def rewrite_skill_refs(
             "jobs_updated": len(rewrites),
             "jobs_scanned": len(jobs),
         }
+
+
+@contextlib.contextmanager
+def use_cron_store(home: Union[str, Path, None] = None):
+    """Context manager to temporarily override HERMES_DIR / CRON_DIR for a specific home."""
+    global HERMES_DIR, CRON_DIR, JOBS_FILE, OUTPUT_DIR, TICKER_HEARTBEAT_FILE, TICKER_SUCCESS_FILE
+    if home is None:
+        yield
+        return
+    old_hermes = HERMES_DIR
+    old_cron = CRON_DIR
+    old_jobs = JOBS_FILE
+    old_out = OUTPUT_DIR
+    old_hb = TICKER_HEARTBEAT_FILE
+    old_succ = TICKER_SUCCESS_FILE
+    try:
+        p = Path(home).expanduser()
+        HERMES_DIR = p
+        CRON_DIR = p / "cron"
+        JOBS_FILE = CRON_DIR / "jobs.json"
+        OUTPUT_DIR = CRON_DIR / "output"
+        TICKER_HEARTBEAT_FILE = CRON_DIR / ".ticker_heartbeat"
+        TICKER_SUCCESS_FILE = CRON_DIR / ".ticker_success"
+        yield
+    finally:
+        HERMES_DIR = old_hermes
+        CRON_DIR = old_cron
+        JOBS_FILE = old_jobs
+        OUTPUT_DIR = old_out
+        TICKER_HEARTBEAT_FILE = old_hb
+        TICKER_SUCCESS_FILE = old_succ
+
+
+def _has_pause_marker(job: Dict[str, Any]) -> bool:
+    """True when the record carries any operator-facing pause signal."""
+    if _coerce_job_text(job.get("state")).strip() == "paused":
+        return True
+    return bool(job.get("paused_at"))
+
+
+def is_job_runnable(job: Dict[str, Any]) -> bool:
+    """True iff the scheduler may fire this job.
+
+    ``enabled`` is the scheduler-honoured flag. Pause markers (``state`` /
+    ``paused_at``) are a second gate so a contradictory half-paused record
+    never fires even before self-heal runs.
+    """
+    if not job.get("enabled", True):
+        return False
+    if _has_pause_marker(job):
+        return False
+    return True
+
+
+def effective_job_state(job: dict) -> str:
+    """Operator-facing state derived from the scheduler-honoured flag.
+
+    A job with ``enabled=true`` must never display as paused — that was the
+    07-30 outage failure mode (list looked frozen, fleet kept merging).
+    Terminal states (completed/error) are preserved regardless of enabled.
+    """
+    stored = _coerce_job_text(job.get("state")).strip()
+    if stored in {"completed", "error"}:
+        return stored
+    if not job.get("enabled", True):
+        if _has_pause_marker(job) or stored == "paused":
+            return "paused"
+        return stored or "paused"
+    # enabled=true is authoritative: never claim paused
+    if stored == "paused" or job.get("paused_at"):
+        return "scheduled"
+    return stored or "scheduled"

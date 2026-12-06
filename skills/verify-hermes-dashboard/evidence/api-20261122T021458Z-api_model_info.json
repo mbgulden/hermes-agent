@@ -1,0 +1,5 @@
+{
+  "path": "/api/model/info",
+  "status": 200,
+  "body": "{\"model\":\"local-qwen-27b-q8-fred\",\"provider\":\"qwen27b-fred-local\",\"auto_context_length\":131072,\"config_context_length\":0,\"effective_context_length\":131072,\"capabilities\":{}}"
+}
