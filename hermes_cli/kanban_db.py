@@ -8339,6 +8339,12 @@ class DispatchResult:
     operator-actionable failure. Tracked separately so health telemetry
     can distinguish "real stuck" (nothing spawned but spawnable work
     available) from "correctly idle" (nothing spawnable in the queue)."""
+    skipped_cap_exempt: list[str] = field(default_factory=list)
+    """Ready/review task ids skipped because their assignee is in
+    ``kanban.cap_exempt_profiles``. These tasks are dispatched externally
+    (e.g. the hermes-muse bridge claim loop), never by this dispatcher.
+    Tracked so telemetry shows the exemption is actively filtering, not
+    silently dropping work."""
     skipped_per_profile_capped: list[tuple[str, str, int]] = field(default_factory=list)
     """Tasks deferred this tick because their assignee is already at
     ``kanban.max_in_progress_per_profile`` (#21582). Each entry is
