@@ -107,6 +107,112 @@ def _release_singleton_lock(handle) -> None:
         pass
 
 
+def _aggregate_tick_results(results) -> dict:
+    """Aggregate per-board ``DispatchResult``s into one tick summary (B3).
+
+    Pure helper so the tick-result telemetry is unit-testable without
+    driving the gateway watcher loop. ``None`` results (quarantined /
+    failed boards) contribute nothing. ``memory_pressure`` keeps the
+    worst value seen (``"critical"`` beats ``"elevated"`` beats ``None``).
+    """
+    spawned_total = 0
+    skipped_locked = False
+    respawn_guarded: list = []
+    skipped_cap_exempt: list = []
+    memory_pressure = None
+    for _slug, res in (results or []):
+        if res is None:
+            continue
+        spawned = getattr(res, "spawned", None) or []
+        spawned_total += len(spawned)
+        if getattr(res, "skipped_locked", False):
+            skipped_locked = True
+        respawn_guarded.extend(getattr(res, "respawn_guarded", None) or [])
+        skipped_cap_exempt.extend(getattr(res, "skipped_cap_exempt", None) or [])
+        pressure = getattr(res, "memory_pressure", None)
+        if pressure == "critical":
+            memory_pressure = "critical"
+        elif pressure is not None and memory_pressure != "critical":
+            memory_pressure = pressure
+    return {
+        "spawned_total": spawned_total,
+        "skipped_locked": skipped_locked,
+        "respawn_guarded": respawn_guarded,
+        "skipped_cap_exempt": skipped_cap_exempt,
+        "memory_pressure": memory_pressure,
+    }
+
+
+def _tick_result_log_line(tick_result, *, ready_pending) -> Optional[str]:
+    """Format the B3 tick-result log line, or ``None`` when the tick does
+    not qualify: the line fires only when work is pending
+    (``ready_pending``) and nothing spawned — the exact state where the
+    dispatcher looks stuck and the failing step must be named.
+    """
+    if not ready_pending or tick_result["spawned_total"] != 0:
+        return None
+    guarded = tick_result["respawn_guarded"]
+    guarded_ids = [tid for tid, _reason in guarded[:10]]
+    guarded_suffix = "" if len(guarded) <= 10 else f" +{len(guarded) - 10} more"
+    return (
+        "kanban dispatcher tick result: ready_pending=true spawned=0 "
+        f"skipped_locked={tick_result['skipped_locked']} "
+        f"respawn_guarded={len(guarded)} "
+        f"respawn_guarded_ids={guarded_ids}{guarded_suffix} "
+        f"skipped_cap_exempt={len(tick_result['skipped_cap_exempt'])} "
+        f"memory_pressure={tick_result['memory_pressure']}"
+    )
+
+
+def _spawn_budget_available(max_in_progress, running_total) -> bool:
+    """True when the tick's spawn budget is > 0 (B2 warning narrowing).
+
+    ``max_in_progress=None`` means no cap is configured, so a spawn was
+    possible. Otherwise the budget is the effective cap minus the
+    host-level running total. Callers pass the memory-derived effective
+    cap (``resolve_max_in_progress``) — the same value the dispatcher
+    enforces — and a running total that already excludes cap-exempt
+    profiles where that feature exists (on main the exempt set is
+    empty, so the plain count is the whole story).
+    """
+    if max_in_progress is None:
+        return True
+    return (max_in_progress - running_total) > 0
+
+
+def _count_running_total() -> int:
+    """Host-level running-task total across all boards (B2 budget input).
+
+    Mirrors the board iteration in ``_ready_nonempty`` (nested in the
+    dispatcher watcher): each board's ``count_running_tasks`` is summed
+    so the spawn budget reflects the machine, not one board. A board
+    that fails to open contributes 0 — a broken board must not brick
+    the telemetry on healthy ones.
+    """
+    from hermes_cli import kanban_db as _kb
+
+    try:
+        boards = _kb.list_boards(include_archived=False)
+    except Exception:
+        boards = [_kb.read_board_metadata(_kb.DEFAULT_BOARD)]
+    total = 0
+    for b in boards:
+        slug = b.get("slug") or _kb.DEFAULT_BOARD
+        conn = None
+        try:
+            conn = _kb.connect(board=slug)
+            total += _kb.count_running_tasks(conn)
+        except Exception:
+            continue
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+    return total
+
+
 class GatewayKanbanWatchersMixin:
     """Kanban watcher / notifier / dispatcher loops for GatewayRunner."""
 
@@ -1214,10 +1320,35 @@ class GatewayKanbanWatchersMixin:
                             res.promoted,
                             len(res.auto_blocked) if hasattr(res.auto_blocked, "__len__") else 0,
                         )
-                # Health telemetry (aggregate across boards)
+                # B3 tick-result telemetry (aggregate across boards): when
+                # work is pending but nothing spawned, log the full tick
+                # result so a stuck episode names its failing step
+                # (lock / guard / cap / memory) instead of leaving the
+                # outcome unobservable (root-cause report §2.3).
+                tick_result = _aggregate_tick_results(results)
                 ready_pending = await asyncio.to_thread(_ready_nonempty)
+                tick_line = _tick_result_log_line(
+                    tick_result, ready_pending=ready_pending
+                )
+                if tick_line is not None:
+                    logger.info("%s", tick_line)
+                # Health telemetry (aggregate across boards)
                 if ready_pending and not any_spawned:
-                    bad_ticks += 1
+                    # B2 narrowing (root-cause report §2.4): a tick only
+                    # counts toward bad_ticks when a spawn was actually
+                    # possible. At max_in_progress the queue is full, not
+                    # stuck — the streak resets instead of warning. The
+                    # budget uses the same memory-derived cap resolution
+                    # the dispatcher applies, and counts running tasks
+                    # host-wide (across boards).
+                    effective_max = _kb.resolve_max_in_progress(max_in_progress)
+                    if _spawn_budget_available(
+                        effective_max,
+                        await asyncio.to_thread(_count_running_total),
+                    ):
+                        bad_ticks += 1
+                    else:
+                        bad_ticks = 0
                 else:
                     bad_ticks = 0
                 if bad_ticks >= HEALTH_WINDOW:
