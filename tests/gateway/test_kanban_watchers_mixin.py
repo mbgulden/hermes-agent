@@ -67,3 +67,101 @@ def test_singleton_dispatcher_lock_is_exclusive(tmp_path):
     h3, st3 = _acquire_singleton_lock(lock)
     assert st3 == "held" and h3 is not None
     _release_singleton_lock(h3)
+
+
+def _fake_tick_result(**overrides):
+    """Minimal DispatchResult stand-in for the B3 aggregation tests."""
+    from types import SimpleNamespace
+
+    base = {
+        "spawned": [],
+        "skipped_locked": False,
+        "respawn_guarded": [],
+        "skipped_cap_exempt": [],
+        "memory_pressure": None,
+    }
+    base.update(overrides)
+    return SimpleNamespace(**base)
+
+
+def test_aggregate_tick_results_sums_boards_and_keeps_worst_pressure():
+    """B3: the tick summary sums spawned across boards, ORs
+    skipped_locked, concatenates the guard/exempt buckets, and keeps the
+    worst memory pressure; a None (quarantined) board contributes
+    nothing."""
+    from gateway.kanban_watchers import _aggregate_tick_results
+
+    results = [
+        (
+            "main",
+            _fake_tick_result(
+                spawned=[("t1", "kai", "/w")],
+                skipped_locked=True,
+                respawn_guarded=[("t2", "recent_success")],
+                skipped_cap_exempt=["t3"],
+                memory_pressure="elevated",
+            ),
+        ),
+        ("other", None),
+        (
+            "third",
+            _fake_tick_result(
+                respawn_guarded=[("t4", "blocker_auth")],
+                memory_pressure="critical",
+            ),
+        ),
+    ]
+    agg = _aggregate_tick_results(results)
+    assert agg["spawned_total"] == 1
+    assert agg["skipped_locked"] is True
+    assert agg["respawn_guarded"] == [
+        ("t2", "recent_success"),
+        ("t4", "blocker_auth"),
+    ]
+    assert agg["skipped_cap_exempt"] == ["t3"]
+    assert agg["memory_pressure"] == "critical"
+
+
+def test_tick_result_log_line_fires_only_on_pending_zero_spawn():
+    """B3 (AC1): the log line fires only when work is pending and nothing
+    spawned, and carries every named field."""
+    from gateway.kanban_watchers import _tick_result_log_line
+
+    agg = {
+        "spawned_total": 0,
+        "skipped_locked": True,
+        "respawn_guarded": [("t2", "recent_success")],
+        "skipped_cap_exempt": ["t3"],
+        "memory_pressure": "elevated",
+    }
+    line = _tick_result_log_line(agg, ready_pending=True)
+    assert line is not None
+    for fragment in (
+        "ready_pending=true",
+        "spawned=0",
+        "skipped_locked=True",
+        "respawn_guarded=1",
+        "respawn_guarded_ids=['t2']",
+        "skipped_cap_exempt=1",
+        "memory_pressure=elevated",
+    ):
+        assert fragment in line, f"{fragment!r} missing from {line!r}"
+    # No line when something spawned, or when nothing is pending.
+    assert (
+        _tick_result_log_line({**agg, "spawned_total": 1}, ready_pending=True)
+        is None
+    )
+    assert _tick_result_log_line(agg, ready_pending=False) is None
+
+
+def test_spawn_budget_available():
+    """B2 (§2.4): the spawn budget is positive exactly when the running
+    total is below the effective cap; no configured cap means a spawn
+    was possible."""
+    from gateway.kanban_watchers import _spawn_budget_available
+
+    assert _spawn_budget_available(24, 24) is False  # at cap: no budget
+    assert _spawn_budget_available(24, 23) is True
+    assert _spawn_budget_available(1, 0) is True
+    assert _spawn_budget_available(1, 1) is False
+    assert _spawn_budget_available(None, 500) is True  # no cap configured

@@ -8,6 +8,7 @@ operator footgun that only manifests in long-running setups.
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import sys
 import tempfile
@@ -148,3 +149,38 @@ def test_kanban_swarm_uses_existing_humanizer_skill():
         f"humanizer skill missing at {humanizer_path}; the kanban_swarm fix "
         "for #29415 requires this bundled skill to exist"
     )
+
+
+def test_cli_dispatch_json_includes_tick_result_fields(
+    isolated_kanban_home, monkeypatch, capsys
+):
+    """B3: `hermes kanban dispatch --json` must serialize the tick-result
+    fields the gateway tick log carries — skipped_locked, respawn_guarded,
+    skipped_cap_exempt, memory_pressure — so the CLI dry-run and the
+    gateway tick are comparable when a stuck episode is investigated."""
+    from hermes_cli import kanban as kb_cli
+    from hermes_cli import kanban_db
+
+    monkeypatch.setattr("hermes_cli.config.load_config", lambda: {"kanban": {}})
+
+    result = kanban_db.DispatchResult(
+        skipped_locked=True,
+        respawn_guarded=[("t_x", "recent_success")],
+        skipped_cap_exempt=["t_y"],
+        memory_pressure="elevated",
+    )
+    monkeypatch.setattr(kanban_db, "dispatch_once", lambda conn, **kw: result)
+
+    args = argparse.Namespace(dry_run=True, max=None, failure_limit=2, json=True)
+    assert kb_cli._cmd_dispatch(args) == 0
+
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["skipped_locked"] is True
+    assert payload["respawn_guarded"] == [
+        {"task_id": "t_x", "reason": "recent_success"}
+    ]
+    assert payload["skipped_cap_exempt"] == ["t_y"]
+    assert payload["memory_pressure"] == "elevated"
+    # Pre-existing keys still present (no silent drop of the old shape).
+    assert payload["reclaimed"] == 0
+    assert payload["spawned"] == []
