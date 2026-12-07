@@ -726,36 +726,73 @@ def test_stale_claim_reclaim_event_records_diagnostic_payload(
         assert payload["host_local"] is True
 
 
-def test_detect_crashed_workers_systemic_failure_fast_block(
+def test_detect_crashed_workers_same_error_repeated_crash_trips(
     kanban_home, monkeypatch,
 ):
-    """When many tasks crash with the same error, trip the breaker faster."""
+    """The breaker trips when the SAME task crashes with the same error
+    repeatedly (the pid-death crash streak hits its bound) — even when other
+    tasks are also crashing.
+
+    Regression coverage for t_6e04ff10: the trip is decided against the
+    task's own ``_PID_DEATH_FAILURE_LIMIT`` crash streak, NOT against the
+    unified ``consecutive_failures`` counter. Sibling tasks that crash only
+    once (below their own bound) stay ``ready``; the flapping task that
+    crashes 3 times with the same error is blocked with a ``gave_up`` event.
+    (The earlier "many tasks / systemic threshold" design was removed — the
+    streak is per-task, so repeated crashes on one task are the trip trigger.)
+    """
     import hermes_cli.kanban_db as _kb
 
     monkeypatch.setattr(_kb, "_pid_alive", lambda _pid: False)
+    monkeypatch.setenv("HERMES_KANBAN_CRASH_GRACE_SECONDS", "0")
 
     with kb.connect() as conn:
-        task_ids = []
-        for i in range(4):
-            tid = kb.create_task(conn, title=f"task-{i}", assignee="a")
-            host = _kb._claimer_id().split(":", 1)[0]
-            conn.execute(
-                "UPDATE tasks SET status='running', worker_pid=?, "
-                "claim_lock=? WHERE id=?",
-                (90000 + i, f"{host}:w{i}", tid),
+        host = _kb._claimer_id().split(":", 1)[0]
+
+        # Two sibling tasks crash exactly once: below the crash bound, so
+        # they stay ready for re-dispatch.
+        siblings = []
+        for i in range(2):
+            sid = kb.create_task(conn, title=f"sis-{i}", assignee="a")
+            _spawn_and_crash(conn, sid, 91000 + i, host, f"s{i}")
+            siblings.append(sid)
+
+        # The flapping task crashes the bound number of times (3) with the
+        # same "pid N exited with code 1" shape -> breaker trips.
+        tid = kb.create_task(conn, title="flap", assignee="a")
+        for i in range(_kb._PID_DEATH_FAILURE_LIMIT):  # 3
+            pid = 92000 + i
+            if i:
+                conn.execute(
+                    "UPDATE tasks SET status='ready', worker_pid=NULL, "
+                    "claim_lock=NULL, claim_expires=NULL WHERE id=?",
+                    (tid,),
+                )
+                conn.commit()
+            _spawn_and_crash(conn, tid, pid, host, f"f{i}")
+
+        # The flapping task is the one blocked (and got a gave_up).
+        flap = kb.get_task(conn, tid)
+        assert flap.status == "blocked", (
+            f"flapping task should be blocked after {_kb._PID_DEATH_FAILURE_LIMIT} "
+            f"same-error crashes, got {flap.status}"
+        )
+        gave_up = conn.execute(
+            "SELECT 1 FROM task_events WHERE task_id=? AND kind='gave_up' "
+            "LIMIT 1", (tid,),
+        ).fetchone()
+        assert gave_up is not None, "flapping task should have a gave_up event"
+        # The trip did NOT feed the flapping task's unified failure counter.
+        assert flap.consecutive_failures == 0, (
+            f"same-error crash trip must not feed consecutive_failures, "
+            f"got {flap.consecutive_failures}"
+        )
+        # Siblings (single crash, below bound) are still ready, not blocked.
+        for sid in siblings:
+            s = kb.get_task(conn, sid)
+            assert s.status == "ready", (
+                f"sibling {sid} should stay ready (single crash), got {s.status}"
             )
-            task_ids.append(tid)
-        conn.commit()
-
-        crashed = kb.detect_crashed_workers(conn)
-        assert len(crashed) == 4
-
-        for tid in task_ids:
-            task = kb.get_task(conn, tid)
-            assert task.status == "blocked", (
-                f"task {tid} should be blocked (systemic), got {task.status}"
-            )
-
 
 def test_detect_crashed_workers_isolated_failure_auto_blocks(
     kanban_home, monkeypatch,
@@ -878,6 +915,27 @@ def _exited_status(code: int) -> int:
     return code << 8
 
 
+def _spawn_and_crash(conn, tid: str, pid: int, host: str, worker: str):
+    """Open a REAL run for ``tid`` (via claim), point its worker at a dead
+    ``pid`` on this host, record the exit in the reap registry, then run the
+    reclaim pass. This is the production crash shape — claim opens a run so
+    ``detect_crashed_workers`` can close it as a ``crashed`` run (which is what
+    the pid-death / protocol-violation streaks count). Returns the reclaim
+    result.
+
+    Callers must first ensure the task is ``ready`` (or ``todo`` promoted to
+    ready) so the claim succeeds; a freshly created task is ready.
+    """
+    kb.claim_task(conn, tid, claimer=f"{host}:{worker}")
+    conn.execute(
+        "UPDATE tasks SET worker_pid = ? WHERE id = ?", (pid, tid),
+    )
+    conn.commit()
+    import hermes_cli.kanban_db as _kb
+    _kb._record_worker_exit(pid, _exited_status(1))
+    return kb.detect_crashed_workers(conn)
+
+
 def test_classify_worker_exit_recognizes_rate_limit_sentinel(kanban_home):
     import hermes_cli.kanban_db as _kb
 
@@ -955,32 +1013,140 @@ def test_rate_limit_exit_requeues_without_counting_failure(
 
 
 def test_real_crash_still_counts_and_trips_breaker(kanban_home, monkeypatch):
-    """Sanity: a genuine non-zero crash (not the sentinel) still increments
-    the failure counter and trips the breaker — the rate-limit carve-out is
-    surgical, not a blanket "never count crashes"."""
+    """Sanity: a genuine non-zero crash (not the sentinel) still trips the
+    breaker — the rate-limit carve-out is surgical, not a blanket "never count
+    crashes". Uses the production crash shape (claim opens a run, the reclaim
+    pass closes it as a ``crashed`` run) so the pid-death streak advances; at
+    the crash bound (``_PID_DEATH_FAILURE_LIMIT == 3``) the breaker trips via
+    ``force_trip``. See ``test_pid_death_crash_does_not_feed_failure_counter``
+    for the invariant that this trip must NOT feed ``consecutive_failures``.
+    """
     import hermes_cli.kanban_db as _kb
 
     monkeypatch.setattr(_kb, "_pid_alive", lambda _pid: False)
+    monkeypatch.setenv("HERMES_KANBAN_CRASH_GRACE_SECONDS", "0")
 
     with kb.connect() as conn:
         host = _kb._claimer_id().split(":", 1)[0]
         tid = kb.create_task(conn, title="crash", assignee="a")
 
-        for i in range(2):  # DEFAULT_FAILURE_LIMIT == 2
+        for i in range(_kb._PID_DEATH_FAILURE_LIMIT):  # 3
             pid = 60000 + i
-            conn.execute(
-                "UPDATE tasks SET status='running', worker_pid=?, "
-                "claim_lock=? WHERE id=?",
-                (pid, f"{host}:w{i}", tid),
-            )
-            conn.commit()
-            _kb._record_worker_exit(pid, _exited_status(1))  # generic failure
-            kb.detect_crashed_workers(conn)
+            if i:
+                conn.execute(
+                    "UPDATE tasks SET status='ready', worker_pid=NULL, "
+                    "claim_lock=NULL, claim_expires=NULL WHERE id=?",
+                    (tid,),
+                )
+                conn.commit()
+            _spawn_and_crash(conn, tid, pid, host, f"w{i}")  # generic failure
 
         task = kb.get_task(conn, tid)
         assert task.status == "blocked", (
             f"genuine crashes should still trip the breaker, got {task.status}"
         )
+
+
+def test_pid_death_crash_does_not_feed_failure_counter(
+    kanban_home, monkeypatch,
+):
+    """Regression (t_6e04ff10): a reaper-closed pid-death crash trips its OWN
+    bounded crash streak (``_PID_DEATH_FAILURE_LIMIT``) but must NOT feed the
+    task's unified ``consecutive_failures`` counter.
+
+    Before the fix, the third reaper misfire called ``_record_task_failure``
+    with ``force_trip=True`` which STILL bumped ``consecutive_failures`` by 1
+    (the "still counted" branch). With a low/unified failure budget that extra
+    feed let three reaper misfires auto-block a healthy task even though the
+    task had never genuinely failed. The trip is decided against the crash
+    streak budget; the failure budget must stay independent.
+
+    After the fix: 3 crashes -> task is blocked (streak bound hit, ``gave_up``
+    emitted) but ``consecutive_failures`` stays 0 the whole time.
+    """
+    import hermes_cli.kanban_db as _kb
+
+    monkeypatch.setattr(_kb, "_pid_alive", lambda _pid: False)
+    monkeypatch.setenv("HERMES_KANBAN_CRASH_GRACE_SECONDS", "0")
+
+    with kb.connect() as conn:
+        host = _kb._claimer_id().split(":", 1)[0]
+        tid = kb.create_task(conn, title="crash", assignee="a")
+
+        for i in range(_kb._PID_DEATH_FAILURE_LIMIT):  # 3
+            pid = 70000 + i
+            if i:
+                conn.execute(
+                    "UPDATE tasks SET status='ready', worker_pid=NULL, "
+                    "claim_lock=NULL, claim_expires=NULL WHERE id=?",
+                    (tid,),
+                )
+                conn.commit()
+            _spawn_and_crash(conn, tid, pid, host, f"w{i}")
+            task = kb.get_task(conn, tid)
+            # The crash streak is what decides the trip — it must advance.
+            assert _kb._pid_death_streak(conn, tid) == i + 1, (
+                f"crash {i}: pid-death streak should be {i + 1}, "
+                f"got {_kb._pid_death_streak(conn, tid)}"
+            )
+            # The unified failure counter must NEVER see the reaper's misfire.
+            assert task.consecutive_failures == 0, (
+                f"crash {i}: pid-death crash must not feed "
+                f"consecutive_failures, got {task.consecutive_failures}"
+            )
+
+        task = kb.get_task(conn, tid)
+        # At the bound the breaker trips (blocked + gave_up) ...
+        assert task.status == "blocked", (
+            f"3 pid-death crashes should trip the breaker, got {task.status}"
+        )
+        gave_up = conn.execute(
+            "SELECT 1 FROM task_events WHERE task_id=? AND kind='gave_up' "
+            "LIMIT 1", (tid,),
+        ).fetchone()
+        assert gave_up is not None, "expected a gave_up event at the crash bound"
+        # ... but the unified counter stayed untouched the whole time.
+        assert task.consecutive_failures == 0, (
+            f"reaper misfire leaked into the failure counter: "
+            f"{task.consecutive_failures}"
+        )
+
+
+def test_pid_death_below_bound_stays_ready_no_counter_feed(
+    kanban_home, monkeypatch,
+):
+    """Below the crash bound the task stays ``ready`` for re-dispatch and the
+    unified failure counter stays 0 — a bounded crash is a crash, not a task
+    failure. The mirror of the test above: no trip, no counter feed, all along.
+    """
+    import hermes_cli.kanban_db as _kb
+
+    monkeypatch.setattr(_kb, "_pid_alive", lambda _pid: False)
+    monkeypatch.setenv("HERMES_KANBAN_CRASH_GRACE_SECONDS", "0")
+
+    with kb.connect() as conn:
+        host = _kb._claimer_id().split(":", 1)[0]
+        tid = kb.create_task(conn, title="crash", assignee="a")
+
+        for i in range(_kb._PID_DEATH_FAILURE_LIMIT - 1):  # 2 < 3
+            pid = 80000 + i
+            if i:
+                conn.execute(
+                    "UPDATE tasks SET status='ready', worker_pid=NULL, "
+                    "claim_lock=NULL, claim_expires=NULL WHERE id=?",
+                    (tid,),
+                )
+                conn.commit()
+            _spawn_and_crash(conn, tid, pid, host, f"w{i}")
+            task = kb.get_task(conn, tid)
+            assert task.status == "ready", (
+                f"crash {i}: below-bound crash should stay ready, "
+                f"got {task.status}"
+            )
+            assert task.consecutive_failures == 0, (
+                f"crash {i}: below-bound crash must not feed the counter, "
+                f"got {task.consecutive_failures}"
+            )
 
 
 def test_respawn_guard_defers_rate_limited_within_cooldown(
