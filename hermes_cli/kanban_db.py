@@ -262,6 +262,23 @@ _CTX_MAX_FIELD_BYTES    = 4 * 1024   # 4 KB per summary/error/metadata/result
 _CTX_MAX_BODY_BYTES     = 8 * 1024   # 8 KB per task.body (opening post)
 _CTX_MAX_COMMENT_BYTES  = 2 * 1024   # 2 KB per comment
 
+# PID-death crash streak (BR-GEN3-6).
+#
+# A worker that dies with its PID gone is a MACHINERY failure (reaper-closed
+# orphan), not a work failure.  The breaker's ``consecutive_failures``
+# counter must therefore NOT be fed by these runs -- three reaper misfires
+# used to auto-block a perfectly healthy task.  Instead, PID-death crashes
+# track their own streak (``_pid_death_streak``) with a separate bound; when
+# the bound is exhausted the breaker is tripped via ``force_trip`` (which
+# bypasses the failure-counter comparison but leaves the counter itself
+# untouched).
+#
+# _PID_DEATH_FAILURE_LIMIT: consecutive PID-death crashes before the breaker
+# trips on the streak alone.  Kept at 3 on purpose: one reaper misfire
+# requeues, two requeue, three means the machinery is genuinely broken and
+# escalation is correct.
+_PID_DEATH_FAILURE_LIMIT = 3
+
 
 # ---------------------------------------------------------------------------
 # Paths
@@ -6246,12 +6263,63 @@ def detect_crashed_workers(conn: sqlite3.Connection) -> list[str]:
         for _, _, _, _, err_text in crash_details:
             fp = _error_fingerprint(err_text)
             _fp_counts[fp] = _fp_counts.get(fp, 0) + 1
+        # BR-GEN3-6: PID-death crash streak per task.  A pid-death crash is
+        # a MACHINERY failure (reaper-closed orphan / killed child), not a
+        # work failure, so it must NOT feed the breaker's
+        # ``consecutive_failures`` counter (that's what let three reaper
+        # misfires auto-block a healthy task on 2026-12-07).  Instead we
+        # track each task's own streak here; when it reaches
+        # ``_PID_DEATH_FAILURE_LIMIT`` we trip the breaker via
+        # ``force_trip=True``, which bypasses the counter-vs-threshold
+        # comparison and leaves ``consecutive_failures`` untouched.
+        # The two budgets stay independent: work failures count toward
+        # ``consecutive_failures``, machinery failures count toward the
+        # per-task crash streak persisted in the run history
+        # (``_pid_death_streak``).
         for tid, pid, claimer, protocol_violation, error_text in crash_details:
             fp = _error_fingerprint(error_text)
             is_systemic = (
                 not protocol_violation
                 and _fp_counts.get(fp, 0) >= 3
             )
+            # Precise pid-death classification: the reaper's else-branch
+            # error texts are "pid {N} exited with code {C}",
+            # "pid {N} killed by signal {S}", "pid {N} not alive".  All
+            # three are MACHINERY observations (the reaper saw the child
+            # gone; for "not alive" it never even observed an exit) and
+            # none is a genuine work failure, so all ride the streak path.
+            is_pid_death = (
+                not protocol_violation
+                and error_text.startswith("pid ")
+                and ("exited with code" in error_text
+                     or "killed by signal" in error_text
+                     or "not alive" in error_text)
+            )
+            if is_pid_death:
+                # The reaper-closed run already ended as 'crashed' inside
+                # the main txn above (with {"pid", "claimer"} in the run's
+                # metadata) and the task is back at 'ready'.  Read the
+                # task's persisted pid-death crash streak (count of
+                # consecutive crashed runs carrying a pid) and only trip
+                # the breaker when the streak budget is exhausted.
+                streak = _pid_death_streak(conn, tid)
+                if streak >= _PID_DEATH_FAILURE_LIMIT:
+                    tripped = _record_task_failure(
+                        conn, tid,
+                        error=error_text,
+                        outcome="crashed",
+                        force_trip=True,
+                        release_claim=False,
+                        end_run=False,
+                        event_payload_extra={
+                            "pid": pid,
+                            "claimer": claimer,
+                            "pid_death_streak": streak,
+                        },
+                    )
+                    if tripped:
+                        auto_blocked.append(tid)
+                continue
             tripped = _record_task_failure(
                 conn, tid,
                 error=error_text,
@@ -6281,6 +6349,7 @@ def _record_task_failure(
     *,
     outcome: str,
     failure_limit: int = None,
+    force_trip: bool = False,
     release_claim: bool = False,
     end_run: bool = False,
     event_payload_extra: Optional[dict] = None,
@@ -6318,6 +6387,20 @@ def _record_task_failure(
       2. caller-supplied ``failure_limit`` (gateway passes the config
          value from ``kanban.failure_limit``; tests pass fixed values)
       3. ``DEFAULT_FAILURE_LIMIT``
+
+    ``force_trip=True`` trips the breaker unconditionally, skipping the
+    counter-vs-threshold comparison (the resolution order above is then
+    only reported in the ``gave_up`` payload, not re-evaluated). Callers
+    use it when they have already applied their own bounded-retry policy
+    — e.g. the clean-exit protocol-violation streak or the pid-death crash
+    streak in ``detect_crashed_workers``, which resolve the per-task
+    ``max_retries`` override against that streak itself.
+    A forced trip flips the task to ``blocked`` and emits a ``gave_up``
+    event, but it does NOT feed the task's ``consecutive_failures``
+    counter: the decision came from the streak budget, not from genuine
+    task failures, so the two budgets must stay independent. Counting the
+    reaper's misfire into ``consecutive_failures`` is what let three
+    reaper misfires auto-block a healthy task.
     """
     if failure_limit is None:
         failure_limit = DEFAULT_FAILURE_LIMIT
@@ -6329,7 +6412,15 @@ def _record_task_failure(
         ).fetchone()
         if row is None:
             return False
-        failures = int(row["consecutive_failures"]) + 1
+        if force_trip:
+            # BR-GEN3-6: the trip decision came from the caller's own
+            # bounded streak budget (pid-death crash streak in
+            # detect_crashed_workers), NOT from the failure counter.
+            # Leave the counter untouched so machinery failures never
+            # feed the work-failure budget; the two stay independent.
+            failures = int(row["consecutive_failures"])
+        else:
+            failures = int(row["consecutive_failures"]) + 1
         cur_status = row["status"]
 
         # Per-task override wins over both caller-supplied and default
@@ -6344,9 +6435,72 @@ def _record_task_failure(
             effective_limit = int(failure_limit)
             limit_source = "dispatcher"
 
-        if failures >= effective_limit:
+        if force_trip or failures >= effective_limit:
             # Trip the breaker.
-            if release_claim:
+            if force_trip:
+                # The caller already decided, against its own bounded
+                # streak budget (clean-exit protocol-violation or pid-death
+                # crash streak in ``detect_crashed_workers``), that the
+                # breaker should trip. Trip it — flip to blocked and emit a
+                # ``gave_up`` event — but do NOT feed the task's
+                # ``consecutive_failures`` counter. The reaper misfired
+                # against this task, not a genuine task failure; counting it
+                # here is what let three reaper misfires auto-block a healthy
+                # task (the trip was decided by the streak budget, so the
+                # failure budget must stay independent). The ``gave_up``
+                # payload reports ``failures`` (the pre-trip value) for
+                # observability; the counter itself is left untouched.
+                prev_failures = int(row["consecutive_failures"])
+                if release_claim:
+                    # Spawn path: still running, also clear claim state.
+                    conn.execute(
+                        "UPDATE tasks SET status = 'blocked', "
+                        "claim_lock = NULL, claim_expires = NULL, "
+                        "worker_pid = NULL, last_failure_error = ? "
+                        "WHERE id = ? AND status IN ('running', 'ready', 'review')",
+                        (error[:500], task_id),
+                    )
+                else:
+                    # Timeout/crash path: source phase already restored with
+                    # claim cleared; just flip to blocked. The
+                    # ``consecutive_failures`` column is deliberately NOT
+                    # updated — see the note above.
+                    conn.execute(
+                        "UPDATE tasks SET status = 'blocked', "
+                        "last_failure_error = ? "
+                        "WHERE id = ? AND status IN ('ready', 'review', 'running')",
+                        (error[:500], task_id),
+                    )
+                run_id = None
+                if end_run:
+                    # Only the spawn path has an open run to close.
+                    run_id = _end_run(
+                        conn, task_id,
+                        outcome="gave_up", status="gave_up",
+                        error=error[:500],
+                        metadata={
+                            "failures": prev_failures,
+                            "force_trip": True,
+                            "trigger_outcome": outcome,
+                            "effective_limit": effective_limit,
+                            "limit_source": limit_source,
+                        },
+                    )
+                payload = {
+                    "failures": prev_failures,
+                    "force_trip": True,
+                    "effective_limit": effective_limit,
+                    "limit_source": limit_source,
+                    "error": error[:500],
+                    "trigger_outcome": outcome,
+                }
+                if event_payload_extra:
+                    payload.update(event_payload_extra)
+                _append_event(
+                    conn, task_id, "gave_up", payload, run_id=run_id,
+                )
+                blocked = True
+            elif release_claim:
                 # Spawn path: still running, also clear claim state.
                 conn.execute(
                     "UPDATE tasks SET status = 'blocked', claim_lock = NULL, "
@@ -6426,6 +6580,41 @@ def _record_task_failure(
                 )
             # Timeout/crash path's caller already emitted its own event.
     return blocked
+
+
+def _pid_death_streak(conn, task_id):
+    """Return this task's consecutive pid-death crash streak.
+
+    BR-GEN3-6: reaper-closed runs (pid-death crashes) are machinery
+    failures, not task failures, so they must NOT feed the breaker's
+    ``consecutive_failures`` counter.  Instead each task keeps its own
+    crash streak (persisted in ``task_runs.metadata``); when the
+    streak reaches ``_PID_DEATH_FAILURE_LIMIT`` the breaker trips via
+    ``force_trip``.  Any non-crashed run (success, gave_up,
+    rate_limited, ...) resets the streak to zero.
+    """
+    import json as _json
+    rows = conn.execute(
+        "SELECT metadata, outcome FROM task_runs "
+        "WHERE task_id = ? ORDER BY id DESC LIMIT 50",
+        (task_id,),
+    ).fetchall()
+    streak = 0
+    for row in rows:
+        meta_raw = row["metadata"] if "metadata" in row.keys() else None
+        outcome = row["outcome"]
+        if outcome == "crashed":
+            is_pid_death = False
+            if meta_raw:
+                try:
+                    meta = _json.loads(meta_raw)
+                    is_pid_death = bool(meta.get("pid"))
+                except Exception:
+                    is_pid_death = False
+            streak += 1 if is_pid_death else 0
+        else:
+            break
+    return streak
 
 
 # Backward-compat alias. Old name is referenced from tests and possibly
