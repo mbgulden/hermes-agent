@@ -714,7 +714,11 @@ def enforce_max_runtime(conn: sqlite3.Connection, *, signal_fn=None) -> list[str
 
 # A running task with no heartbeat for this long is inactive regardless of
 # ``dispatch_stale_timeout_seconds`` (spec: ">4h started + no commits in 1h").
-_STALE_HEARTBEAT_GAP_SECONDS = 3600
+# Claim heartbeat backstop tuned to 1800s (ported from fork 26b93d4b;
+# lever-2 option B, halves worst-case orphan recovery 60->30 min;
+# approved by Michael Nov 3, 2026. 1.0 renamed the constant from
+# DEFAULT_CLAIM_HEARTBEAT_MAX_STALE_SECONDS to _STALE_HEARTBEAT_GAP_SECONDS.)
+_STALE_HEARTBEAT_GAP_SECONDS = 1800
 
 
 def detect_stale_running(
