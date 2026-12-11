@@ -57,6 +57,27 @@ def _cmd_tail(args: argparse.Namespace) -> int:
     return _poll_loop(args.interval, tick)
 
 
+def _resolve_cli_failure_limit(args, kanban_cfg=None) -> int:
+    """CLI --failure-limit > kanban.failure_limit config > packaged
+    default. Mirrors the gateway dispatcher resolution so a manual
+    dispatch tick cannot promote blocked-as-record tasks the gateway
+    tick would hold (item-6 fix list #1)."""
+    explicit = getattr(args, "failure_limit", None)
+    if isinstance(explicit, int) and explicit >= 1:
+        return explicit
+    if kanban_cfg is None:
+        try:
+            from hermes_cli.config import load_config
+            cfg = load_config()
+            kanban_cfg = cfg.get("kanban", {}) if isinstance(cfg, dict) else {}
+        except Exception:
+            kanban_cfg = {}
+    raw = (kanban_cfg or {}).get("failure_limit")
+    if isinstance(raw, int) and raw >= 1:
+        return raw
+    return kbd.DEFAULT_FAILURE_LIMIT
+
+
 def _cmd_dispatch(args: argparse.Namespace) -> int:
     # Honour kanban.default_assignee, kanban.max_in_progress,
     # kanban.max_in_progress_per_profile and kanban.max_spawn with the same
@@ -87,7 +108,7 @@ def _cmd_dispatch(args: argparse.Namespace) -> int:
             dry_run=args.dry_run,
             max_spawn=max_spawn,
             max_in_progress=max_in_progress,
-            failure_limit=getattr(args, "failure_limit", kbd.DEFAULT_FAILURE_LIMIT),
+            failure_limit=_resolve_cli_failure_limit(args, _kanban_cfg),
             default_assignee=default_assignee,
             max_in_progress_per_profile=max_in_progress_per_profile,
         )
@@ -253,7 +274,7 @@ def _cmd_daemon(args: argparse.Namespace) -> int:
         kbd.run_daemon(
             interval=args.interval,
             max_spawn=args.max,
-            failure_limit=getattr(args, "failure_limit", kbd.DEFAULT_FAILURE_LIMIT),
+            failure_limit=_resolve_cli_failure_limit(args),
             on_tick=_on_tick,
         )
     finally:
