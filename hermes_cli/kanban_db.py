@@ -1997,6 +1997,27 @@ def _resume_status_from_events(conn: sqlite3.Connection, task_id: str) -> str:
     return "ready"
 
 
+def _configured_failure_limit() -> int:
+    """``kanban.failure_limit`` from config, else ``DEFAULT_FAILURE_LIMIT``.
+
+    Mirrors ``configured_max_in_progress`` in kanban_db_dispatch: a positive
+    integer wins, anything unset/invalid falls through to the default, and a
+    config read failure never breaks a promotion tick.
+    """
+    try:
+        from hermes_cli.config import load_config_readonly
+        raw = (load_config_readonly() or {}).get("kanban", {}).get("failure_limit")
+    except Exception:
+        return DEFAULT_FAILURE_LIMIT
+    if raw is None:
+        return DEFAULT_FAILURE_LIMIT
+    try:
+        ival = int(raw)
+    except (TypeError, ValueError):
+        return DEFAULT_FAILURE_LIMIT
+    return ival if ival >= 1 else DEFAULT_FAILURE_LIMIT
+
+
 def recompute_ready(conn: sqlite3.Connection, failure_limit: int | None = None) -> int:
     """Wake due ``scheduled`` parks, then promote ``todo``/``blocked`` tasks whose
     parents are all done/archived; returns the count. Opens its own IMMEDIATE
@@ -2005,13 +2026,13 @@ def recompute_ready(conn: sqlite3.Connection, failure_limit: int | None = None) 
     ``blocked`` is skipped when sticky (explicit ``kanban_block``) or when
     ``consecutive_failures`` reached the limit (else the breaker could never
     trip). Limit order matches ``_record_task_failure``: ``max_retries`` >
-    ``failure_limit`` > ``DEFAULT_FAILURE_LIMIT``.
+    ``failure_limit`` > ``kanban.failure_limit`` config > ``DEFAULT_FAILURE_LIMIT``.
 
     1. The most recent block event was a worker-initiated ``kanban_block`` — those stay blocked until an
     explicit ``kanban_unblock`` (#28712).
     """
     if failure_limit is None:
-        failure_limit = DEFAULT_FAILURE_LIMIT
+        failure_limit = _configured_failure_limit()
     promoted = 0
     with write_txn(conn):
         # Before the todo scan so a wake landing in ``todo`` is promoted this call.
