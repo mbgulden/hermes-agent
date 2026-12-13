@@ -8,6 +8,8 @@ import asyncio
 import concurrent.futures
 import contextvars
 import logging
+import threading
+import time
 from typing import Optional
 
 from fastapi import APIRouter, HTTPException
@@ -210,6 +212,78 @@ def _nous_recommended_default() -> dict:
     return recommended_nous_default_model()
 
 
+# Non-Nous recommended-default builds the full models payload (provider
+# discovery) per request; an authenticated call measured 23.2s returning
+# empty (Dec 12 2026 audit). Cache the small result per profile home +
+# provider slug, and bound the build like /api/model/info's probe: on
+# timeout the caller degrades to an empty model instead of waiting out
+# provider discovery. Empty results cache only briefly so an
+# authenticate-then-ask onboarding flow is not stuck with a pre-auth
+# empty answer; timeout empties are not cached at all. Nous keeps its
+# own per-profile tier caches and is untouched.
+_RECOMMENDED_CACHE_TTL_S = 300.0
+_RECOMMENDED_EMPTY_TTL_S = 30.0
+_RECOMMENDED_BUILD_BUDGET_S = 8.0
+_recommended_cache: dict = {}
+_recommended_cache_lock = threading.Lock()
+
+
+def _build_recommended_default(slug: str, profile: Optional[str]) -> dict:
+    from hermes_cli.inventory import build_models_payload, load_picker_context
+    from hermes_cli.models import pick_silent_default_model
+
+    # build_models_payload -> list_authenticated_providers ->
+    # _save_discovered_models_to_config: this GET lazily PERSISTS
+    # discovered custom-provider models, so it needs the scope too.
+    with _config_profile_scope(profile):
+        payload = build_models_payload(load_picker_context())
+    for row in payload.get("providers", []):
+        if str(row.get("slug", "")).lower() == slug:
+            models = [str(m) for m in (row.get("models") or [])]
+            return {"provider": slug,
+                    "model": pick_silent_default_model(models, provider=slug),
+                    "free_tier": None}
+    return {"provider": slug, "model": "", "free_tier": None}
+
+
+def _recommended_default_cached(slug: str, profile: Optional[str]) -> dict:
+    # Entering the scope resolves the effective home for the cache key
+    # (a named profile, a task-local override, or the launch profile are
+    # distinct entries) and preserves the unknown-profile 404.
+    from hermes_constants import get_hermes_home
+
+    with _config_profile_scope(profile):
+        key = (str(get_hermes_home()), slug)
+    now = time.monotonic()
+    with _recommended_cache_lock:
+        hit = _recommended_cache.get(key)
+        if hit is not None and hit[0] > now:
+            return dict(hit[1])
+    pool = concurrent.futures.ThreadPoolExecutor(
+        max_workers=1, thread_name_prefix="recommended-default")
+    try:
+        # copy_context: an unnamed profile is the request's effective
+        # home, which may be a task-local override the bare worker
+        # thread would not see (same pattern as the model-info probe).
+        result = pool.submit(
+            contextvars.copy_context().run,
+            _build_recommended_default, slug, profile,
+        ).result(timeout=_RECOMMENDED_BUILD_BUDGET_S)
+    except concurrent.futures.TimeoutError:
+        _log.warning(
+            "GET /api/model/recommended-default: payload build for %r "
+            "exceeded %.1fs — returning empty model",
+            slug, _RECOMMENDED_BUILD_BUDGET_S,
+        )
+        return {"provider": slug, "model": "", "free_tier": None}
+    finally:
+        pool.shutdown(wait=False)
+    ttl = _RECOMMENDED_CACHE_TTL_S if result.get("model") else _RECOMMENDED_EMPTY_TTL_S
+    with _recommended_cache_lock:
+        _recommended_cache[key] = (time.monotonic() + ttl, dict(result))
+    return result
+
+
 @router.get("/api/model/recommended-default")
 def get_recommended_default_model(provider: str = "", profile: Optional[str] = None):
     """Recommended default model for a freshly-authenticated provider, mirroring
@@ -234,18 +308,7 @@ def get_recommended_default_model(provider: str = "", profile: Optional[str] = N
             return {"provider": "nous", "model": "", "free_tier": None}
 
     try:
-        from hermes_cli.inventory import build_models_payload, load_picker_context
-        from hermes_cli.models import pick_silent_default_model
-
-        # build_models_payload -> list_authenticated_providers -> _save_discovered_models_to_config:
-        # this GET lazily PERSISTS discovered custom-provider models, so it needs the scope too.
-        with _config_profile_scope(profile):
-            payload = build_models_payload(load_picker_context())
-        for row in payload.get("providers", []):
-            if str(row.get("slug", "")).lower() == slug:
-                models = [str(m) for m in (row.get("models") or [])]
-                return {"provider": slug, "model": pick_silent_default_model(models, provider=slug), "free_tier": None}
-        return {"provider": slug, "model": "", "free_tier": None}
+        return _recommended_default_cached(slug, profile)
     except HTTPException:
         raise  # an unknown ?profile= is the scope's 404, not an empty recommendation
     except Exception:
