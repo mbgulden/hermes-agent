@@ -177,7 +177,8 @@ _CARD_SUMMARY_PREVIEW_CHARS = 200
 
 
 def _task_dict(task: kanban_db.Task, *, latest_summary: Optional[str] = None,
-               current_run_started_at: Optional[int] = None) -> dict[str, Any]:
+               current_run_started_at: Optional[int] = None,
+               list_view: bool = False) -> dict[str, Any]:
     d = asdict(task)
     # Derived age metrics so the UI can colour stale cards without client deltas.
     try:
@@ -189,6 +190,15 @@ def _task_dict(task: kanban_db.Task, *, latest_summary: Optional[str] = None,
     # Start of the current task_runs row (``tasks.started_at`` is the FIRST-EVER
     # start; after a retry the run clock must tick from the fresh run).
     d["current_run_started_at"] = current_run_started_at
+    # List endpoints keep bodies short; full body comes from /tasks/:id.
+    # (Was comment-only in the installed plugin: /board shipped every task
+    # body, 45MB of the 51MB payload / ~79s load on 2026-12-12. Cards
+    # preview; the drawer fetches detail.)
+    if list_view:
+        for field in ("body", "result", "last_failure_error"):
+            value = d.get(field)
+            if isinstance(value, str) and len(value) > 500:
+                d[field] = value[:500]
     return d
 
 
@@ -328,7 +338,7 @@ def get_board(
         for t in tasks:
             full = summary_map.get(t.id)
             d = _task_dict(t, latest_summary=(full[:_CARD_SUMMARY_PREVIEW_CHARS] if full else None),
-                           current_run_started_at=run_start_map.get(t.id))
+                           current_run_started_at=run_start_map.get(t.id), list_view=True)
             d["link_counts"] = link_counts.get(t.id, {"parents": 0, "children": 0})
             d["comment_count"] = comment_counts.get(t.id, 0)
             d["progress"] = progress.get(t.id)  # None when the task has no children

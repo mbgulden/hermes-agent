@@ -1400,8 +1400,9 @@ class _PluginApiHotMount:
     Registered after every startup router, so it only sees plugins that are not mounted yet
     (auth and ``_plugin_api_runtime_gate`` already ran). On a successful hot mount the SAME
     request is re-routed to the fresh routes in-process — no redirect: Desktop's transport
-    never follows a 3xx and would fail the first poll. A second miss lands back here, finds the
-    plugin mounted and gets the plain 404, so re-routing cannot loop. A class instance, not a
+    never follows a 3xx and would fail the first poll. A second miss lands back here with the
+    _hermes_plugin_hot_mount_retried scope flag set and gets the plain 404, so re-routing
+    cannot loop (the mounted-check alone recursed on unknown subpaths, 2026-12-12). A class instance, not a
     function: Starlette wraps plain functions as ``request -> response`` endpoints.
     """
 
@@ -1409,11 +1410,17 @@ class _PluginApiHotMount:
         from hermes_cli.web_server import app
         from hermes_cli.web_server_plugin_profiles import plugin_request_scope
         name = str(scope.get("path_params", {}).get("name", ""))
+        if scope.get("_hermes_plugin_hot_mount_retried"):
+            # Already re-routed once after a hot mount and still no route matched:
+            # this subpath does not exist. Never mount/re-route again (loop guard;
+            # observed RecursionError on unknown plugin subpaths, 2026-12-12).
+            await JSONResponse({"detail": "Not Found"}, status_code=404)(scope, receive, send)
+            return
         with plugin_request_scope(scope):  # a ``?profile=`` selection decides its own cold mount (PLG-3)
             mounted = await asyncio.to_thread(_try_hot_mount_plugin_api, name)
         if mounted:
             _log.info("Hot-mounted plugin API routes on first request: /api/plugins/%s/", name)
-            await app.router(dict(scope, path_params={}), receive, send)
+            await app.router(dict(scope, path_params={}, _hermes_plugin_hot_mount_retried=True), receive, send)
             return
         await JSONResponse({"detail": "Not Found"}, status_code=404)(scope, receive, send)
 
