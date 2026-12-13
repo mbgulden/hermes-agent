@@ -2874,9 +2874,13 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
         """Start PTB's webhook server (Telegram pushes updates; lets cloud platforms auto-wake suspended
         machines). SECURITY: TELEGRAM_WEBHOOK_SECRET is REQUIRED — without it the endpoint accepts forged
         updates (GHSA-3vpc-7q5r-276h); refuse to start rather than run fail-open."""
-        webhook_port = env_int("TELEGRAM_WEBHOOK_PORT", 8443)
+        extra = self.config.extra or {}
+        # Per-profile config wins over process env: in a multiplexed gateway,
+        # several Telegram adapters share one process environment, so env-only
+        # host/port settings collapse every profile onto the same listener.
+        webhook_port = int(extra.get("webhook_port") or env_int("TELEGRAM_WEBHOOK_PORT", 8443))
         # Default "" → tornado listens on IPv4 + IPv6; "0.0.0.0" is unreachable on IPv6-only networks.
-        webhook_host = (os.getenv("TELEGRAM_WEBHOOK_HOST", "").strip() or str((self.config.extra or {}).get("webhook_host") or "").strip())
+        webhook_host = (str(extra.get("webhook_host") or "").strip() or os.getenv("TELEGRAM_WEBHOOK_HOST", "").strip())
         webhook_secret = (_get_scoped_secret("TELEGRAM_WEBHOOK_SECRET") or "").strip()
         if not webhook_secret:
             raise RuntimeError(
