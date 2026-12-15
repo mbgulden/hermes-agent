@@ -79,6 +79,49 @@ def _resolve_cli_failure_limit(args, kanban_cfg=None) -> int:
 
 
 def _cmd_dispatch(args: argparse.Namespace) -> int:
+    # ESTOP guard: honour the same global emergency stop the embedded
+    # dispatcher checks (gateway/kanban_watchers_common.py). When engaged,
+    # skip config load / DB connect / dispatch_once entirely — zero spawns,
+    # zero DB writes — and report the paused reason. Exit 0: a deliberate
+    # global pause is normal operation, not a failure. Fails open if estop
+    # is unimportable, consistent with _kanban_dispatch_allowed.
+    try:
+        import logging as _logging
+
+        from agent.estop import check_paused, get_state, sentinel_path
+
+        if check_paused("kanban-dispatch-cli", _logging.getLogger("hermes.kanban-dispatch-cli")):
+            state = get_state() or {}
+            reason = state.get("reason") or "no reason recorded"
+            if getattr(args, "json", False):
+                _print_json({
+                    "reclaimed": 0,
+                    "crashed": [],
+                    "timed_out": [],
+                    "stale": [],
+                    "auto_blocked": [],
+                    "promoted": 0,
+                    "reaped_terminal_workers": [],
+                    "spawned": [],
+                    "skipped_unassigned": [],
+                    "skipped_nonspawnable": [],
+                    "skipped_per_profile_capped": [],
+                    "auto_assigned_default": [],
+                    "respawn_guarded": [],
+                    "rate_limited": [],
+                    "skipped_locked": False,
+                    "memory_pressure": None,
+                    "paused": True,
+                    "paused_reason": reason,
+                    "paused_sentinel": str(sentinel_path()),
+                }, ascii=True)
+            else:
+                print(f"Paused: ESTOP is engaged — no workers spawned (reason: {reason})")
+                print(f"Remove with: hermes resume   (sentinel: {sentinel_path()})")
+                print("Spawned:      0")
+            return 0
+    except ImportError:
+        pass
     # Honour kanban.default_assignee, kanban.max_in_progress,
     # kanban.max_in_progress_per_profile and kanban.max_spawn with the same
     # semantics as the gateway dispatch path.
