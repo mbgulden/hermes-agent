@@ -96,6 +96,10 @@ class DispatchResult:
     """``(task_id, assignee, current_running_count)`` deferred because the
     assignee is at ``kanban.max_in_progress_per_profile``. Picked up on a later
     tick; separate bucket so dashboards show "profile busy" vs "stuck"."""
+    skipped_wip_gate: list[tuple[str, str]] = field(default_factory=list)
+    """``(task_id, reason)`` deferred pre-claim by the batch WIP gate
+    (integration-queue caps); the task stays ``ready`` with no claim taken,
+    so there is no claimed-task leak to release."""
     crashed: list[str] = field(default_factory=list)
     """Task ids reclaimed because their worker PID disappeared."""
     auto_blocked: list[str] = field(default_factory=list)
@@ -140,6 +144,8 @@ def describe_suppression(results: Iterable[Optional[DispatchResult]]) -> str:
             counts[reason] = counts.get(reason, 0) + 1
         if res.rate_limited:
             counts["rate_limited"] = counts.get("rate_limited", 0) + len(res.rate_limited)
+        for _task_id, _reason in res.skipped_wip_gate:
+            counts["wip_gate_paused"] = counts.get("wip_gate_paused", 0) + 1
         if res.skipped_locked:
             counts["skipped_locked"] = counts.get("skipped_locked", 0) + 1
         if res.memory_pressure:
@@ -1883,6 +1889,81 @@ def _call_spawn_fn(spawn_fn, task: Task, workspace: str, board: Optional[str]) -
         return spawn_fn(task, workspace)
 
 
+# --- Batch WIP gate (ops-ship P5) -------------------------------------------
+# Consumer wiring: _dispatch_lane_task invokes the gate BEFORE claiming, so an
+# over-cap pause never takes (and therefore never leaks) a claim. Gate errors
+# fail CLOSED (pause + reason), never open. Explicit operator opt-out only:
+# HERMES_WIP_GATE_DISABLED=1. Script/caps overridable for portability/tests.
+_WIP_GATE_DEFAULT_SCRIPT = "/home/ubuntu/work/grok-updated-03-batch-wip/wip_gate.py"
+
+
+def _wip_gate_repo_path(workspace_path: Optional[str]) -> Optional[Path]:
+    """Repo root owning a worktree task's ``workspace_path``.
+
+    ``workspace_path`` is NOT the repo's parent (the finish2 defect): it is
+    the repo root itself, ``<repo>/.worktrees/<task-id>`` (possibly not yet
+    materialized), or a concrete linked-worktree checkout. Resolve via
+    ``git rev-parse --git-common-dir`` when the path exists (common dir's
+    parent is the main repo for both main and linked checkouts); strip a
+    trailing ``.worktrees/<id>`` when it does not.
+    """
+    if not workspace_path:
+        return None
+    requested = Path(workspace_path).expanduser()
+    if requested.parent.name == ".worktrees":
+        return requested.parent.parent
+    if requested.exists():
+        try:
+            out = subprocess.run(
+                ["git", "-C", str(requested), "rev-parse", "--git-common-dir"],
+                capture_output=True, text=True, timeout=5,
+            )
+        except Exception:
+            out = None
+        if out is not None and out.returncode == 0 and out.stdout.strip():
+            common = Path(out.stdout.strip())
+            if not common.is_absolute():
+                common = (requested / common).resolve()
+            return common.parent
+        for ancestor in [requested, *requested.parents]:
+            if (ancestor / ".git").exists():
+                return ancestor
+        return None
+    for ancestor in requested.parents:
+        if ancestor.name == ".worktrees":
+            return ancestor.parent
+        if (ancestor / ".git").exists():
+            return ancestor
+    return None
+
+
+def _wip_gate_pause_reason(workspace_path: Optional[str]) -> Optional[str]:
+    """``None`` = dispatch allowed; otherwise the pause reason (fail closed)."""
+    if os.environ.get("HERMES_WIP_GATE_DISABLED") == "1":
+        return None
+    repo_path = _wip_gate_repo_path(workspace_path)
+    if repo_path is None:
+        return f"wip_gate_error: cannot derive repo from workspace_path={workspace_path!r}"
+    script = os.environ.get("HERMES_WIP_GATE_SCRIPT", _WIP_GATE_DEFAULT_SCRIPT)
+    if not Path(script).is_file():
+        return f"wip_gate_error: gate script not found: {script}"
+    try:
+        gate = subprocess.run(
+            [sys.executable, script, "--repo-path", str(repo_path),
+             "--pr-cap", os.environ.get("HERMES_WIP_GATE_PR_CAP", "3"),
+             "--branch-cap", os.environ.get("HERMES_WIP_GATE_BRANCH_CAP", "10")],
+            capture_output=True, text=True, timeout=10,
+        )
+    except Exception as exc:  # timeout / spawn failure: pause, never open
+        return f"wip_gate_error: {exc}"
+    if gate.returncode == 0:
+        return None
+    detail = (gate.stderr or gate.stdout or "").strip().splitlines()
+    tail = detail[-1] if detail else f"rc={gate.returncode}"
+    kind = "over_cap" if gate.returncode == 1 else "wip_gate_error"
+    return f"{kind}: repo={repo_path} {tail}"
+
+
 def _dispatch_lane_task(
     conn: sqlite3.Connection,
     row: sqlite3.Row,
@@ -1952,6 +2033,26 @@ def _dispatch_lane_task(
         if per_profile_cap is not None and name:
             per_profile_running[name] = per_profile_running.get(name, 0) + 1
 
+    # Batch WIP gate, BEFORE claim: an over-cap (or gate-error) pause leaves
+    # the task ready and unclaimed -- no claim to leak or release.
+    ws_row = conn.execute(
+        "SELECT workspace_kind, workspace_path FROM tasks WHERE id = ?",
+        (task_id,)).fetchone()
+    if ws_row is not None and ws_row["workspace_kind"] == "worktree":
+        pause_reason = _wip_gate_pause_reason(ws_row["workspace_path"])
+        if pause_reason is not None:
+            result.skipped_wip_gate.append((task_id, pause_reason))
+            if not dry_run:
+                with _kb.write_txn(conn):
+                    last = conn.execute(
+                        "SELECT kind, payload FROM task_events WHERE task_id = ? "
+                        "ORDER BY created_at DESC, id DESC LIMIT 1", (task_id,)).fetchone()
+                    if (last is None or last["kind"] != "wip_gate_paused"
+                            or last["payload"] != _kb._json_or_null({"reason": pause_reason})):
+                        _kb._append_event(conn, task_id, "wip_gate_paused",
+                                          {"reason": pause_reason})
+            return False
+
     if dry_run:
         result.spawned.append((task_id, assignee, ""))
         _count_spawn(assignee)
@@ -1961,34 +2062,6 @@ def _dispatch_lane_task(
     if claimed is None:
         return False
     try:
-        # WIP GATE: Check integration queue caps before resolving workspace
-        # If over cap, pause the task (return False to defer to next tick)
-        if claimed.workspace_kind == "worktree":
-            try:
-                import subprocess as sp
-                
-                # Determine repo path from workspace_path
-                repo_path = str(Path(claimed.workspace_path).parent) if claimed.workspace_path else "/home/ubuntu/work"
-                
-                # Call WIP gate (exit 0 = allowed, exit 1 = paused)
-                gate_result = sp.run(
-                    ['python3', '/home/ubuntu/work/grok-updated-03-batch-wip/wip_gate.py',
-                     '--repo-path', repo_path,
-                     '--pr-cap', '3', '--branch-cap', '10'],
-                    capture_output=True, text=True, timeout=10
-                )
-                
-                # If gate returns non-zero, WIP cap exceeded -> pause task
-                if gate_result.returncode != 0:
-                    # Log the pause and defer task to next tick
-                    import logging
-                    logging.warning(f"WIP gate paused task {claimed.id}: {gate_result.stderr.strip()}")
-                    return False
-            except Exception as gate_exc:
-                # Gate error: log but don't block (fail open for gate errors)
-                import logging
-                logging.warning(f"WIP gate check failed for task {claimed.id}: {gate_exc}")
-        
         resolved_branch_name = None
         if claimed.workspace_kind == "worktree":
             workspace, resolved_branch_name = _kbw._resolve_worktree_workspace(claimed, board=board)
