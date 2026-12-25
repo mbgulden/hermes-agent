@@ -1961,6 +1961,34 @@ def _dispatch_lane_task(
     if claimed is None:
         return False
     try:
+        # WIP GATE: Check integration queue caps before resolving workspace
+        # If over cap, pause the task (return False to defer to next tick)
+        if claimed.workspace_kind == "worktree":
+            try:
+                import subprocess as sp
+                
+                # Determine repo path from workspace_path
+                repo_path = str(Path(claimed.workspace_path).parent) if claimed.workspace_path else "/home/ubuntu/work"
+                
+                # Call WIP gate (exit 0 = allowed, exit 1 = paused)
+                gate_result = sp.run(
+                    ['python3', '/home/ubuntu/work/grok-updated-03-batch-wip/wip_gate.py',
+                     '--repo-path', repo_path,
+                     '--pr-cap', '3', '--branch-cap', '10'],
+                    capture_output=True, text=True, timeout=10
+                )
+                
+                # If gate returns non-zero, WIP cap exceeded -> pause task
+                if gate_result.returncode != 0:
+                    # Log the pause and defer task to next tick
+                    import logging
+                    logging.warning(f"WIP gate paused task {claimed.id}: {gate_result.stderr.strip()}")
+                    return False
+            except Exception as gate_exc:
+                # Gate error: log but don't block (fail open for gate errors)
+                import logging
+                logging.warning(f"WIP gate check failed for task {claimed.id}: {gate_exc}")
+        
         resolved_branch_name = None
         if claimed.workspace_kind == "worktree":
             workspace, resolved_branch_name = _kbw._resolve_worktree_workspace(claimed, board=board)
