@@ -50,9 +50,7 @@ def reset_drain_state() -> None:
 
 def _default_drain(context: dict) -> dict:
     """Record the SLI events for a drained SIGINT. Never raises."""
-    from hermes_cli.kanban_stagnation import (
-        record_sli_event, KIND_SIGHUP_RAW, KIND_SIGHUP_DRAIN, SIGINT_DRAINED_EXIT_CODE,
-    )
+    from hermes_cli.kanban_stagnation import record_sli_event, KIND_SIGHUP_RAW, KIND_SIGHUP_DRAIN
     db_path = context.get("db") or os.environ.get("HERMES_KANBAN_DB")
     task_id = context.get("task_id") or os.environ.get("HERMES_KANBAN_TASK")
     run_id = context.get("run_id") or os.environ.get("HERMES_KANBAN_RUN_ID")
@@ -63,6 +61,7 @@ def _default_drain(context: dict) -> dict:
     if not db_path or not task_id:
         return {"drained": False, "reason": "no board context"}
     import time
+    from hermes_cli.kanban_sigint_drain import SIGINT_DRAINED_EXIT_CODE
     record_sli_event(db_path, task_id, KIND_SIGHUP_RAW,
                      {"pid": os.getpid(), "at": int(time.time())}, run_id=run_id_int)
     record_sli_event(db_path, task_id, KIND_SIGHUP_DRAIN,

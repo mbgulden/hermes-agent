@@ -118,13 +118,26 @@ class StagnationTracker:
 
 def record_sli_event(db_path: str, task_id: str, kind: str, payload: dict, *,
                      run_id: Optional[int] = None) -> None:
-    """Append one SLI-class event to the board DB. Never raises."""
+    """Append one SLI-class event to the board DB. Never raises.
+
+    Writes with plain sqlite3 (INSERT only) so the drain path has no heavy
+    module-chain dependency — a signal handler must not import half the CLI.
+    """
+    import json as _json
+    import sqlite3 as _sqlite3
+    import time as _time
     try:
-        from hermes_cli.kanban_db_connect import connect_closing
-        from hermes_cli import kanban_db as kb
-        from pathlib import Path
-        with connect_closing(Path(db_path)) as conn, kb.write_txn(conn):
-            kb._append_event(conn, task_id, kind, payload, run_id=run_id)
+        conn = _sqlite3.connect(db_path, timeout=5)
+        try:
+            conn.execute(
+                "INSERT INTO task_events (task_id, run_id, kind, payload, created_at) "
+                "VALUES (?, ?, ?, ?, ?)",
+                (task_id, run_id, kind, _json.dumps(payload, default=str),
+                 int(_time.time())),
+            )
+            conn.commit()
+        finally:
+            conn.close()
     except Exception:
         logger.exception("SLI event write failed (kind=%s task=%s)", kind, task_id)
 
