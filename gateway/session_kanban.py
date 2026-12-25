@@ -218,6 +218,21 @@ def bind_worker_context(frame):
 _TURNS_DONE = threading.Event()
 
 
+def _stagnation_window() -> int:
+    """Stagnation window from kanban config, default 30 tool calls."""
+    try:
+        from hermes_cli import config as _config
+        return int((_config.load_config().get("kanban") or {}).get(
+            "stagnation_window", 30))
+    except Exception:
+        return 30
+
+
+def _stagnation_db_path() -> str:
+    from hermes_cli.kanban_db import kanban_db_path
+    return str(kanban_db_path())
+
+
 def _watch_submitter(db, run_id):
     """The dispatcher's spawned worker is this attempt's handle: killing it (an operator, a
     timeout, an OOM kill) must end the attempt, as it did when the worker ran the agent itself.
@@ -287,6 +302,19 @@ def _run_worker_turns(agent, frame, history):
             return agent.run_conversation(frame['text'], conversation_history=history, **worker_display_kwargs(),
                                           **({'task_id': task_id} if task_id else {}),
                                           **({'turn_author': author} if author is not None else {}))
+    
+    # Install the graceful SIGINT drain for this kanban worker (P1a CORE-09).
+    from hermes_cli.kanban_sigint_drain import install_sigint_drain
+    try:
+        install_sigint_drain(
+            {"db": _stagnation_db_path(), "task_id": context.get("task_id"),
+             "run_id": context.get("run_id")},
+            checkpoint_fn=None,
+        )
+    except Exception:
+        import logging
+        logging.getLogger(__name__).exception("SIGINT drain install failed (non-fatal)")
+    
     from hermes_cli.turn_exit import credential_failure_flags, turn_exit_code
     code, last_output = 1, ''
     try:
