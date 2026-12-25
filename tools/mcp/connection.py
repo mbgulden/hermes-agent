@@ -1241,6 +1241,19 @@ class MCPServerTask:
         new_pids: set = set()
         _write_stderr_log_header(self.name)
         stderr = _StderrTee(_get_mcp_stderr_log())
+        # P1a okf single-flight: only the okf-mcp stdio server is flock-guarded;
+        # other stdio MCP servers are unaffected. The lock is released when the
+        # connection closes (finally below). Second holder is rejected.
+        _okf_lock = None
+        if self.name == "okf":
+            from pathlib import Path as _Path
+            from hermes_cli.p1a_worker_guard import SingleInstance as _SingleInstance
+            _okf_lock = _SingleInstance(_Path(get_hermes_home()) / "p1a-okf.lock")
+            if not _okf_lock.acquire():
+                raise RuntimeError(
+                    f"okf-mcp single-flight: lock held at {_okf_lock.lock_path}; "
+                    "refusing duplicate okf-mcp spawn"
+                )
         try:
             async with stdio_client(server_params, errlog=stderr.sink) as (read_stream, write_stream):
                 new_pids = _lifecycle._filter_mcp_children(_lifecycle._snapshot_child_pids() - pids_before)
@@ -1256,6 +1269,8 @@ class MCPServerTask:
                 raise abi_error from exc
             raise
         finally:
+            if _okf_lock is not None:
+                _okf_lock.release()
             stderr.close(timeout=0)
             if new_pids:
                 _release_spawned_children(self.name, new_pids)

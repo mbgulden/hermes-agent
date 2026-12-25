@@ -8,6 +8,7 @@ late-bound via ``_kb`` (import-cycle breaking) so monkeypatching
 from __future__ import annotations
 
 import contextlib
+import json
 import os
 import re
 import signal
@@ -2616,6 +2617,33 @@ def _restart_safe_worker_argv(task: Task, command: list[str]) -> list[str]:
     ).argv
 
 
+def _read_p1a_cap() -> int:
+    """P1a spawn cap from stocking-gates.json p1a_worker.managed_worker_concurrency_cap.
+
+    Resolution order: P1A_SPAWN_CAP env (explicit override), then the gates
+    config next to the fleet-quality repo, then the documented default 6.
+    """
+    env = os.environ.get("P1A_SPAWN_CAP")
+    if env:
+        try:
+            return int(env)
+        except ValueError:
+            pass
+    for candidate in (
+        Path.home() / "work" / "fleet-quality" / "stocking" / "stocking-gates.json",
+        Path.home() / "work" / "fleet-quality-foldin" / "stocking" / "stocking-gates.json",
+    ):
+        try:
+            with open(candidate, encoding="utf-8") as fh:
+                cfg = json.load(fh)
+            cap = int(cfg["p1a_worker"]["managed_worker_concurrency_cap"])
+            if cap > 0:
+                return cap
+        except (OSError, KeyError, ValueError):
+            continue
+    return 6  # documented default from stocking-gates.json p1a_worker
+
+
 def _default_spawn(task: Task, workspace: str, *, board: Optional[str] = None) -> Optional[int]:
     """Fire-and-forget worker client (``-m hermes_cli.kanban_worker_client``) for the claim.
 
@@ -2629,6 +2657,33 @@ def _default_spawn(task: Task, workspace: str, *, board: Optional[str] = None) -
         raise ValueError(f"task {task.id} has no assignee")
     from hermes_cli.kanban_worker_preflight import refuse_unresolved_model
     refuse_unresolved_model(task, workspace, board)  # raises before a worker exists when no model can
+
+    # P1a spawn cap (t_1c3aefab): managed worker concurrency guard at the
+    # dispatcher spawn site. Counts running managed workers (assignee = a real
+    # profile) from the kanban DB and refuses the spawn at the configured cap.
+    # Fail open on DB errors (the dispatcher already has its own caps); the cap
+    # value comes from stocking-gates.json p1a_worker.managed_worker_concurrency_cap.
+    try:
+        from hermes_cli.p1a_worker_guard import spawn_decision
+        from hermes_cli.kanban_db_connect import connect_closing
+        from hermes_cli import kanban_db as _kb
+        _cap = int(_read_p1a_cap())
+        with connect_closing(Path(_kb.kanban_db_path(board=board))) as _conn:
+            _running = _conn.execute(
+                "SELECT COUNT(*) FROM tasks WHERE status = 'running'"
+            ).fetchone()[0]
+        _ok, _why = spawn_decision(_running, _cap)
+        if not _ok:
+            # Spawn cap reached: skip this dispatch, log, return None. The
+            # dispatcher retries on the next tick; no claim is lost (the row
+            # was already claimed by _dispatch_lane_task, so it stays running).
+            import logging
+            logging.getLogger(__name__).warning("P1a spawn cap: %s (task %s)", _why, task.id)
+            return None
+    except Exception:
+        # Guard must never break the spawn path: fail open with a log line.
+        import logging
+        logging.getLogger(__name__).debug("P1a spawn cap check skipped (guard error)", exc_info=True)
 
     from hermes_cli.profiles import normalize_profile_name, resolve_profile_env
 

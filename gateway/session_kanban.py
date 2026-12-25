@@ -315,6 +315,25 @@ def _run_worker_turns(agent, frame, history):
         import logging
         logging.getLogger(__name__).exception("SIGINT drain install failed (non-fatal)")
     
+    # P1a stagnation breaker: track progress per turn; trip after 25 no-progress
+    # turns, hard cap 90. Progress is recorded when the goal loop's judge says
+    # CONTINUE (real work happened); a WAIT/FINALIZE verdict does not count.
+    from hermes_cli.p1a_worker_guard import stagnation_tripped
+    _stagnation = {"turn": 0, "last_progress": 0, "tripped": False}
+    def _note_turn(progress: bool):
+        _stagnation["turn"] += 1
+        if progress:
+            _stagnation["last_progress"] = _stagnation["turn"]
+        tripped, why = stagnation_tripped(_stagnation["turn"], _stagnation["last_progress"])
+        if tripped:
+            _stagnation["tripped"] = True
+            import logging
+            logging.getLogger(__name__).warning(
+                "P1a stagnation breaker tripped: turn %d, last progress %d (%s)",
+                _stagnation["turn"], _stagnation["last_progress"], why)
+        return _stagnation["tripped"]
+    context["_p1a_note_turn"] = _note_turn
+    
     from hermes_cli.turn_exit import credential_failure_flags, turn_exit_code
     code, last_output = 1, ''
     try:
@@ -472,6 +491,15 @@ def _run_task_turns(agent, frame, history, context):
         nonlocal result
         result = agent.run_conversation(prompt, conversation_history=_stored_conversation(agent),
                                         turn_author=KANBAN_TURN_AUTHOR)
+        # P1a stagnation breaker: a settled goal-loop turn is progress. Record it
+        # and check the trip; when tripped, stop continuing (the loop sees the
+        # task_status_fn and the worker finalizes honestly).
+        try:
+            note = context.get("_p1a_note_turn")
+            if note is not None:
+                note(True)
+        except Exception:
+            pass
         return result.get('final_response', '')
     run_kanban_goal_loop(task_id=context['task_id'], goal_text=context['goal_text'], run_turn=turn,
         task_status_fn=status, block_fn=block, max_turns=context['goal_max_turns'] or DEFAULT_MAX_TURNS,
