@@ -1199,6 +1199,22 @@ def create_task(
 
     now = int(time.time())
 
+    # --- STATE tenant enforce (t_bf60cd4c): auto-stamp tenant at creation ---
+    # When the caller did not supply an explicit tenant, derive one from the
+    # task content via the state-tenant-stamp stamp() contract (goal-fed line >
+    # lane markers > legacy-unmapped quarantine; HD+non-muse assignee is
+    # quarantined, never blind-filled). Explicit tenant from the caller always
+    # wins. Quarantine sentinel values are written as-is so the enforce trigger
+    # (installed live) accepts them; they are identifiable rows.
+    if tenant is None:
+        try:
+            from hermes_cli.state_tenant_stamp import stamp_task_tenant
+            tenant = stamp_task_tenant(title, body, assignee)
+        except Exception:
+            # Never let stamping break a create; leave tenant NULL for the
+            # backfill/quarantine path rather than failing the write.
+            tenant = None
+
     # Only persistent kinds inherit the board ``default_workdir``: a scratch
     # task inheriting it would point cleanup at the user's source tree.
     if workspace_path is None and project_repo is None and workspace_kind in {"dir", "worktree"}:
