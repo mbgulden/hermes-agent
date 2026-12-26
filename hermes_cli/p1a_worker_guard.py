@@ -1,17 +1,27 @@
 #!/usr/bin/env python3
 """P1a worker-stability guards (t_019ca6ce / t_4b5cb7d9 / t_7cce481c).
 
-Library + CLI the hermes worker/dispatcher spawn+stop path imports.
-NOT yet wired into the running hermes runtime (host-io t_4b5cb7d9 and
-telemetry t_7cce481c were RUNNING under george/kai when built; not stolen).
-Wiring point: dispatcher spawn (concurrency + okf single-instance),
-worker turn loop (stagnation), SIGINT handler (graceful drain),
-scoreboard refresh (SLI classifier). No prod vLLM/parser/context change.
+Library the hermes worker/dispatcher spawn+stop path imports. Wired
+into: dispatcher pre-claim spawn gate (kanban_db_dispatch), goal-loop
+stagnation breaker (gateway/session_kanban + hermes_cli/goals), okf
+single-flight (tools/mcp/connection). Fix t_e76855d3: the cap counts
+only heartbeat-bound managed fleet workers (never muse, never
+claimed-but-unspawned rows), a refused spawn releases the claim,
+stagnation progress is a measured signal and a trip stops the loop,
+and concurrent okf clients degrade gracefully instead of raising.
 """
 import fcntl, json, os, signal, sys
 from pathlib import Path
 
 # --- host-io: concurrency cap + okf single instance (t_4b5cb7d9) ---
+# Assignees that are NOT managed fleet workers and never consume the
+# spawn cap: muse runs outside the dispatcher spawn path.
+NON_MANAGED_ASSIGNEES = frozenset({"muse"})
+
+def is_managed_assignee(assignee):
+    """True when *assignee* is a managed fleet profile subject to the cap."""
+    return bool(assignee) and str(assignee).strip().lower() not in NON_MANAGED_ASSIGNEES
+
 def spawn_decision(running_managed_workers, cap=6):
     if running_managed_workers >= cap:
         return False, f"queue: {running_managed_workers} managed_workers >= cap {cap}"
@@ -34,7 +44,49 @@ class SingleInstance:
         if self._fh:
             fcntl.flock(self._fh, fcntl.LOCK_UN); self._fh.close(); self._fh = None
 
+def acquire_single_flight(lock_path):
+    """Try to become the single-flight holder for *lock_path*.
+
+    Returns the held :class:`SingleInstance`, or ``None`` when another
+    client already holds it. NEVER raises for contention: concurrent
+    clients degrade gracefully (the caller proceeds with its own
+    server) instead of failing the worker (t_e76855d3).
+    """
+    lock = SingleInstance(lock_path)
+    try:
+        return lock if lock.acquire() else None
+    except OSError:
+        return None
+
 # --- stagnation breaker + SIGINT drain (t_019ca6ce) ---
+class StagnationBreaker:
+    """Per-run no-progress breaker fed a MEASURED progress signal.
+
+    ``note(progress)`` once per settled turn: progress must come from
+    a real signal (board mutation / judge verdict), never an
+    unconditional True — that was the t_1c3aefab defect that made the
+    breaker unable to trip. Returns ``(tripped, why)``; once tripped
+    it stays tripped and the caller must stop continuing.
+    """
+    def __init__(self, no_progress_limit=25, hard_cap=90):
+        self.no_progress_limit = int(no_progress_limit)
+        self.hard_cap = int(hard_cap)
+        self.turn = 0
+        self.last_progress_turn = 0
+        self.tripped = False
+        self.why = ""
+    def note(self, progress):
+        self.turn += 1
+        if progress:
+            self.last_progress_turn = self.turn
+        tripped, why = stagnation_tripped(
+            self.turn, self.last_progress_turn,
+            no_progress_limit=self.no_progress_limit, hard_cap=self.hard_cap)
+        if tripped:
+            self.tripped = True
+            self.why = why
+        return self.tripped, why
+
 def stagnation_tripped(turn, last_progress_turn, no_progress_limit=25, hard_cap=90):
     """Trip before the 90/90 wall: no deliverable/checkpoint progress."""
     if turn >= hard_cap:

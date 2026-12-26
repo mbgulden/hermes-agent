@@ -98,6 +98,10 @@ class DispatchResult:
     assignee is at ``kanban.max_in_progress_per_profile``. Picked up on a later
     tick; separate bucket so dashboards show "profile busy" vs "stuck"."""
     skipped_wip_gate: list[tuple[str, str]] = field(default_factory=list)
+    skipped_spawn_capped: list[tuple[str, str]] = field(default_factory=list)
+    """``(task_id, reason)`` deferred pre-claim by the P1a managed-worker
+    spawn cap, or released back to ready when a spawn was refused after
+    claim. The task stays ``ready``; no claim/run is stranded."""
     """``(task_id, reason)`` deferred pre-claim by the batch WIP gate
     (integration-queue caps); the task stays ``ready`` with no claim taken,
     so there is no claimed-task leak to release."""
@@ -147,6 +151,8 @@ def describe_suppression(results: Iterable[Optional[DispatchResult]]) -> str:
             counts["rate_limited"] = counts.get("rate_limited", 0) + len(res.rate_limited)
         for _task_id, _reason in res.skipped_wip_gate:
             counts["wip_gate_paused"] = counts.get("wip_gate_paused", 0) + 1
+        for _task_id, _reason in res.skipped_spawn_capped:
+            counts["spawn_capped"] = counts.get("spawn_capped", 0) + 1
         if res.skipped_locked:
             counts["skipped_locked"] = counts.get("skipped_locked", 0) + 1
         if res.memory_pressure:
@@ -2054,6 +2060,26 @@ def _dispatch_lane_task(
                                           {"reason": pause_reason})
             return False
 
+    # P1a spawn cap, BEFORE claim (t_e76855d3): count only heartbeat-bound
+    # managed fleet workers (never muse, never claimed-but-unspawned
+    # rows). A refusal leaves the task ready and unclaimed — no run, no
+    # stranded row. Only the real default spawn is capped; an injected
+    # spawn_fn (tests/embedders) manages its own concurrency.
+    if spawn_fn is None:
+        cap_reason = _p1a_spawn_cap_refusal(conn, result, assignee)
+        if cap_reason is not None:
+            result.skipped_spawn_capped.append((task_id, cap_reason))
+            if not dry_run:
+                with _kb.write_txn(conn):
+                    last = conn.execute(
+                        "SELECT kind, payload FROM task_events WHERE task_id = ? "
+                        "ORDER BY created_at DESC, id DESC LIMIT 1", (task_id,)).fetchone()
+                    if (last is None or last["kind"] != "spawn_capped"
+                            or last["payload"] != _kb._json_or_null({"reason": cap_reason})):
+                        _kb._append_event(conn, task_id, "spawn_capped",
+                                          {"reason": cap_reason})
+            return False
+
     if dry_run:
         result.spawned.append((task_id, assignee, ""))
         _count_spawn(assignee)
@@ -2085,6 +2111,17 @@ def _dispatch_lane_task(
         claimed.skills = list(dict.fromkeys([*(claimed.skills or []), "sdlc-review"]))
     try:
         pid = _call_spawn_fn(spawn_fn if spawn_fn is not None else _default_spawn, claimed, str(workspace), board)
+        if not pid and spawn_fn is None:
+            # Refused default spawn (t_e76855d3): a None pid from
+            # _default_spawn is NOT a spawn. Release the claim back to
+            # ready/review with no failure counted, so the row is never
+            # stranded running without a worker. An injected spawn_fn
+            # returning None keeps its legacy meaning (spawned, pid
+            # unknown to the dispatcher).
+            reason = "spawn refused: no worker pid returned (cap or spawn_fn)"
+            _release_claim_spawn_capped(conn, claimed.id, reason)
+            result.skipped_spawn_capped.append((claimed.id, reason))
+            return False
         if pid:
             _set_worker_pid(conn, claimed.id, int(pid), run_id=claimed.current_run_id, claim_lock=claimed.claim_lock)
         # Fires AFTER the PID (when reported) is durably persisted. Best-effort.
@@ -2644,6 +2681,84 @@ def _read_p1a_cap() -> int:
     return 6  # documented default from stocking-gates.json p1a_worker
 
 
+# A worker counts against the P1a cap only while it is heartbeat-bound: a
+# real pid plus a heartbeat (or start) inside this window. Claimed-but-
+# unspawned rows have no pid and never count; muse rows never count.
+_P1A_HEARTBEAT_WINDOW_SECONDS = 300
+
+
+def _p1a_heartbeat_bound_managed_count(conn: sqlite3.Connection, *, exclude_ids=()) -> int:
+    """Running managed fleet workers with a live pid + fresh heartbeat."""
+    from hermes_cli.p1a_worker_guard import NON_MANAGED_ASSIGNEES
+
+    now = int(time.time())
+    cutoff = now - _P1A_HEARTBEAT_WINDOW_SECONDS
+    excluded = ",".join("?" for _ in NON_MANAGED_ASSIGNEES)
+    sql = (
+        "SELECT COUNT(*) FROM tasks WHERE status = 'running' "
+        "AND assignee IS NOT NULL AND lower(assignee) NOT IN (" + excluded + ") "
+        "AND worker_pid IS NOT NULL "
+        "AND (COALESCE(last_heartbeat_at, 0) >= ? "
+        "     OR COALESCE(worker_started_at, 0) >= ?)"
+    )
+    params: list = [*sorted(NON_MANAGED_ASSIGNEES), cutoff, cutoff]
+    ids = [i for i in exclude_ids if i]
+    if ids:
+        sql += " AND id NOT IN (" + ",".join("?" for _ in ids) + ")"
+        params.extend(ids)
+    return int(conn.execute(sql, params).fetchone()[0])
+
+
+def _p1a_spawn_cap_refusal(conn: sqlite3.Connection, result: DispatchResult,
+                           assignee: str) -> Optional[str]:
+    """Pre-claim P1a cap check. Returns a refusal reason or None to spawn.
+
+    Counts heartbeat-bound managed workers plus managed spawns already
+    made this tick (their heartbeats have not landed yet). Fails open on
+    guard errors: the dispatcher\'s own caps still apply.
+    """
+    try:
+        from hermes_cli.p1a_worker_guard import is_managed_assignee, spawn_decision
+
+        if not is_managed_assignee(assignee):
+            return None
+        spawned_ids = [tid for tid, who, _ws in result.spawned
+                       if is_managed_assignee(who)]
+        running = _p1a_heartbeat_bound_managed_count(conn, exclude_ids=spawned_ids)
+        running += len(spawned_ids)
+        ok, why = spawn_decision(running, int(_read_p1a_cap()))
+        return None if ok else why
+    except Exception:
+        import logging
+        logging.getLogger(__name__).debug(
+            "P1a spawn cap check skipped (guard error)", exc_info=True)
+        return None
+
+
+def _release_claim_spawn_capped(conn: sqlite3.Connection, task_id: str,
+                                reason: str) -> None:
+    """Release a claimed row back to ready/review after a refused spawn.
+
+    No failure is counted and no cooldown applies: nothing about the card
+    ran. The run closes as ``spawn_capped`` with a matching event.
+    """
+    with _kb.write_txn(conn):
+        retry_status = _kb._retry_status_for_run(conn, task_id)
+        conn.execute(
+            "UPDATE tasks SET status = ?, claim_lock = NULL, "
+            "claim_expires = NULL, worker_pid = NULL, worker_started_at = NULL "
+            "WHERE id = ? AND status = 'running'",
+            (retry_status, task_id),
+        )
+        run_id = _kb._end_run(
+            conn, task_id, outcome="spawn_capped", status="spawn_capped",
+            error=reason, metadata={"reason": reason, "retry_status": retry_status},
+        )
+        _kb._append_event(conn, task_id, "spawn_capped",
+                          {"reason": reason, "retry_status": retry_status},
+                          run_id=run_id)
+
+
 def _default_spawn(task: Task, workspace: str, *, board: Optional[str] = None) -> Optional[int]:
     """Fire-and-forget worker client (``-m hermes_cli.kanban_worker_client``) for the claim.
 
@@ -2658,32 +2773,13 @@ def _default_spawn(task: Task, workspace: str, *, board: Optional[str] = None) -
     from hermes_cli.kanban_worker_preflight import refuse_unresolved_model
     refuse_unresolved_model(task, workspace, board)  # raises before a worker exists when no model can
 
-    # P1a spawn cap (t_1c3aefab): managed worker concurrency guard at the
-    # dispatcher spawn site. Counts running managed workers (assignee = a real
-    # profile) from the kanban DB and refuses the spawn at the configured cap.
-    # Fail open on DB errors (the dispatcher already has its own caps); the cap
-    # value comes from stocking-gates.json p1a_worker.managed_worker_concurrency_cap.
-    try:
-        from hermes_cli.p1a_worker_guard import spawn_decision
-        from hermes_cli.kanban_db_connect import connect_closing
-        from hermes_cli import kanban_db as _kb
-        _cap = int(_read_p1a_cap())
-        with connect_closing(Path(_kb.kanban_db_path(board=board))) as _conn:
-            _running = _conn.execute(
-                "SELECT COUNT(*) FROM tasks WHERE status = 'running'"
-            ).fetchone()[0]
-        _ok, _why = spawn_decision(_running, _cap)
-        if not _ok:
-            # Spawn cap reached: skip this dispatch, log, return None. The
-            # dispatcher retries on the next tick; no claim is lost (the row
-            # was already claimed by _dispatch_lane_task, so it stays running).
-            import logging
-            logging.getLogger(__name__).warning("P1a spawn cap: %s (task %s)", _why, task.id)
-            return None
-    except Exception:
-        # Guard must never break the spawn path: fail open with a log line.
-        import logging
-        logging.getLogger(__name__).debug("P1a spawn cap check skipped (guard error)", exc_info=True)
+    # P1a spawn cap (t_e76855d3): the cap is enforced PRE-claim in
+    # _dispatch_lane_task (_p1a_spawn_cap_refusal), counting only
+    # heartbeat-bound managed fleet workers. The old post-claim check
+    # here counted ALL running rows (incl. muse + the just-claimed row)
+    # and returned None, which the caller counted as spawned, stranding
+    # claimed rows with no worker. No cap check remains at this site;
+    # a None pid from any spawn path now releases the claim instead.
 
     from hermes_cli.profiles import normalize_profile_name, resolve_profile_env
 

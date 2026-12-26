@@ -1768,6 +1768,7 @@ def run_kanban_goal_loop(
     max_turns: int = DEFAULT_MAX_TURNS,
     first_response: str = "",
     log=None,
+    stagnation_check=None,
 ) -> dict[str, Any]:
     """Drive a kanban worker through a Ralph-style goal loop.
 
@@ -1775,6 +1776,11 @@ def run_kanban_goal_loop(
     ``kanban_block`` / review hand-off); otherwise judge the latest response against ``goal_text``
     (the card's title + body) and feed a continuation or finalize nudge. A WAIT verdict is treated
     as CONTINUE (workers finish via kanban tools, not by parking).
+
+    ``stagnation_check(verdict, wait)`` (optional) is consulted once per
+    judged turn with the judge's real verdict; returning a reason
+    string trips the breaker: the loop blocks the card honestly and
+    stops continuing instead of burning the turn budget.
     """
 
     def _log(msg: str) -> None:
@@ -1828,6 +1834,18 @@ def run_kanban_goal_loop(
         if _transport_failed:
             _log(f"kanban goal loop: judge transport failed on turn {turns_used}; stopping")
             return _result("stopped", "judge transport failure")
+        if stagnation_check is not None:
+            try:
+                trip_reason = stagnation_check(verdict, _wait)
+            except Exception as exc:
+                _log(f"kanban goal loop: stagnation check failed ({exc}); continuing")
+                trip_reason = None
+            if trip_reason:
+                _log(f"kanban goal loop: stagnation breaker tripped on turn {turns_used}: {trip_reason}")
+                _block(f"Goal-mode stagnation breaker tripped: {trip_reason}. "
+                       "Blocking honestly instead of burning the turn budget; "
+                       "resume with a checkpoint comment or a narrower task.")
+                return _result("blocked_stagnation", f"stagnation: {trip_reason}")
         if verdict == "wait":
             verdict = "continue"
         _log(f"kanban goal loop: turn {turns_used}/{max_turns} verdict={verdict} reason={_truncate(reason, 120)}")

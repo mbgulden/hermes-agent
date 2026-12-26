@@ -1241,19 +1241,22 @@ class MCPServerTask:
         new_pids: set = set()
         _write_stderr_log_header(self.name)
         stderr = _StderrTee(_get_mcp_stderr_log())
-        # P1a okf single-flight: only the okf-mcp stdio server is flock-guarded;
-        # other stdio MCP servers are unaffected. The lock is released when the
-        # connection closes (finally below). Second holder is rejected.
+        # P1a okf single-flight (t_e76855d3): only the okf-mcp stdio server
+        # is flock-guarded; other stdio MCP servers are unaffected. The
+        # first client holds the lock (released on close, finally below).
+        # A concurrent client must NEVER raise or lose okf: it degrades
+        # gracefully to its own stdio server for this worker's lifetime.
         _okf_lock = None
         if self.name == "okf":
             from pathlib import Path as _Path
-            from hermes_cli.p1a_worker_guard import SingleInstance as _SingleInstance
-            _okf_lock = _SingleInstance(_Path(get_hermes_home()) / "p1a-okf.lock")
-            if not _okf_lock.acquire():
-                raise RuntimeError(
-                    f"okf-mcp single-flight: lock held at {_okf_lock.lock_path}; "
-                    "refusing duplicate okf-mcp spawn"
-                )
+            from hermes_cli.p1a_worker_guard import acquire_single_flight
+            _okf_lock = acquire_single_flight(
+                _Path(get_hermes_home()) / "p1a-okf.lock")
+            if _okf_lock is None:
+                logger.warning(
+                    "okf-mcp single-flight lock held by another client; "
+                    "proceeding with a per-worker okf-mcp server "
+                    "(graceful degrade, worker unaffected)")
         try:
             async with stdio_client(server_params, errlog=stderr.sink) as (read_stream, write_stream):
                 new_pids = _lifecycle._filter_mcp_children(_lifecycle._snapshot_child_pids() - pids_before)

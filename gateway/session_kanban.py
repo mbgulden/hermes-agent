@@ -233,6 +233,39 @@ def _stagnation_db_path() -> str:
     return str(kanban_db_path())
 
 
+# Event kinds that are bookkeeping, not worker progress.
+_P1A_NON_PROGRESS_EVENTS = (
+    "claimed", "spawned", "heartbeat", "worker_bound", "owner_admitted",
+    "spawn_capped", "respawn_guarded", "skipped_nonspawnable",
+    "wip_gate_paused",
+)
+
+
+def _p1a_progress_snapshot(db_path, task_id) -> int:
+    """Measured progress count for a task: comments + lifecycle events.
+
+    Heartbeats and claim/spawn bookkeeping never count — a worker may
+    heartbeat forever and still be stagnant. Read-only; 0 on any error
+    (the breaker then relies on the judge verdict alone).
+    """
+    if not db_path or not task_id:
+        return 0
+    try:
+        placeholders = ",".join("?" for _ in _P1A_NON_PROGRESS_EVENTS)
+        with closing(sqlite3.connect(
+                Path(db_path).resolve().as_uri() + "?mode=ro", uri=True)) as conn:
+            events = conn.execute(
+                "SELECT COUNT(*) FROM task_events WHERE task_id=? "
+                f"AND kind NOT IN ({placeholders})",
+                (task_id, *_P1A_NON_PROGRESS_EVENTS)).fetchone()[0]
+            comments = conn.execute(
+                "SELECT COUNT(*) FROM task_comments WHERE task_id=?",
+                (task_id,)).fetchone()[0]
+        return int(events) + int(comments)
+    except Exception:
+        return 0
+
+
 def _watch_submitter(db, run_id):
     """The dispatcher's spawned worker is this attempt's handle: killing it (an operator, a
     timeout, an OOM kill) must end the attempt, as it did when the worker ran the agent itself.
@@ -315,24 +348,30 @@ def _run_worker_turns(agent, frame, history):
         import logging
         logging.getLogger(__name__).exception("SIGINT drain install failed (non-fatal)")
     
-    # P1a stagnation breaker: track progress per turn; trip after 25 no-progress
-    # turns, hard cap 90. Progress is recorded when the goal loop's judge says
-    # CONTINUE (real work happened); a WAIT/FINALIZE verdict does not count.
-    from hermes_cli.p1a_worker_guard import stagnation_tripped
-    _stagnation = {"turn": 0, "last_progress": 0, "tripped": False}
-    def _note_turn(progress: bool):
-        _stagnation["turn"] += 1
-        if progress:
-            _stagnation["last_progress"] = _stagnation["turn"]
-        tripped, why = stagnation_tripped(_stagnation["turn"], _stagnation["last_progress"])
+    # P1a stagnation breaker (t_e76855d3): progress is a MEASURED signal —
+    # a board mutation (comment/lifecycle event) since the last judged
+    # turn, or a judge 'done' verdict. The old note(True) after every
+    # settled turn made the breaker unable to trip, and a trip never
+    # stopped the loop; now run_kanban_goal_loop consults
+    # _p1a_stagnation_check per judged turn and blocks + stops on trip.
+    from hermes_cli.p1a_worker_guard import StagnationBreaker
+    _breaker = StagnationBreaker(no_progress_limit=25, hard_cap=90)
+    _progress_seen = {"count": _p1a_progress_snapshot(
+        context.get("db") or _stagnation_db_path(), context.get("task_id"))}
+    def _p1a_stagnation_check(verdict, wait):
+        count = _p1a_progress_snapshot(
+            context.get("db") or _stagnation_db_path(), context.get("task_id"))
+        progress = verdict == "done" or count > _progress_seen["count"]
+        _progress_seen["count"] = max(_progress_seen["count"], count)
+        tripped, why = _breaker.note(progress)
         if tripped:
-            _stagnation["tripped"] = True
             import logging
             logging.getLogger(__name__).warning(
                 "P1a stagnation breaker tripped: turn %d, last progress %d (%s)",
-                _stagnation["turn"], _stagnation["last_progress"], why)
-        return _stagnation["tripped"]
-    context["_p1a_note_turn"] = _note_turn
+                _breaker.turn, _breaker.last_progress_turn, why)
+            return why
+        return None
+    context["_p1a_stagnation_check"] = _p1a_stagnation_check
     
     from hermes_cli.turn_exit import credential_failure_flags, turn_exit_code
     code, last_output = 1, ''
@@ -491,17 +530,12 @@ def _run_task_turns(agent, frame, history, context):
         nonlocal result
         result = agent.run_conversation(prompt, conversation_history=_stored_conversation(agent),
                                         turn_author=KANBAN_TURN_AUTHOR)
-        # P1a stagnation breaker: a settled goal-loop turn is progress. Record it
-        # and check the trip; when tripped, stop continuing (the loop sees the
-        # task_status_fn and the worker finalizes honestly).
-        try:
-            note = context.get("_p1a_note_turn")
-            if note is not None:
-                note(True)
-        except Exception:
-            pass
+        # Stagnation is judged in run_kanban_goal_loop via
+        # _p1a_stagnation_check (measured board progress / judge verdict),
+        # never an unconditional note(True) here (t_e76855d3).
         return result.get('final_response', '')
     run_kanban_goal_loop(task_id=context['task_id'], goal_text=context['goal_text'], run_turn=turn,
         task_status_fn=status, block_fn=block, max_turns=context['goal_max_turns'] or DEFAULT_MAX_TURNS,
-        first_response=result.get('final_response', ''))
+        first_response=result.get('final_response', ''),
+        stagnation_check=context.get('_p1a_stagnation_check'))
     return result
